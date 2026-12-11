@@ -9,6 +9,13 @@
 **    python3 scripts/gen_stress_text.py words.zh.txt stress_text.txt 3
 **    ./bench_ccac words.zh.txt stress_text.txt
 */
+/* memmem() is a GNU/BSD extension.  glibc only declares it when
+** _GNU_SOURCE is defined, and CMake builds with strict -std=c99
+** (C_EXTENSIONS OFF), so enable the declaration explicitly on Linux. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
