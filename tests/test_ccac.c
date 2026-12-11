@@ -274,6 +274,105 @@ TEST(repeated_pattern) {
   ccac_destroy(&ac);
 }
 
+/* ── output links & incremental add ───────────────────────────────────── */
+
+TEST(output_link_order) {
+  ccac_t ac; ccac_init(&ac);
+  ccac_build(&ac, "he\nshe\ne\n", 9, '\n');
+  const char *t = "she";
+  ccac_match_t m[8]; int n = 8;
+  ASSERT(ccac_match(&ac, t, 3, m, &n));
+  ASSERT(n == 3);
+  ASSERT(m[0].s == 0 && m[0].e == 3);  /* she */
+  ASSERT(m[1].s == 1 && m[1].e == 3);  /* he  */
+  ASSERT(m[2].s == 2 && m[2].e == 3);  /* e   */
+  ccac_destroy(&ac);
+}
+
+TEST(add_suffix_after_longer) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_add(&ac, "he", 2, NULL));
+  ASSERT(ccac_add(&ac, "e", 1, NULL));
+  ccac_match_t m[8]; int n = 8;
+  ASSERT(ccac_match(&ac, "he", 2, m, &n));
+  ASSERT(n == 2);  /* "he" and its newly added suffix "e" */
+  ASSERT(m[0].s == 0 && m[0].e == 2);
+  ASSERT(m[1].s == 1 && m[1].e == 2);
+  ccac_destroy(&ac);
+}
+
+TEST(add_new_path) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_add(&ac, "he", 2, NULL));
+  ASSERT(ccac_add(&ac, "she", 3, NULL));
+  ccac_match_t m[8]; int n = 8;
+  ASSERT(ccac_match(&ac, "she", 3, m, &n));
+  ASSERT(n == 2);
+  ASSERT(m[0].s == 0 && m[0].e == 3);
+  ASSERT(m[1].s == 1 && m[1].e == 3);
+  ccac_destroy(&ac);
+}
+
+TEST(build_appends) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_build(&ac, "aaa\nbbb\n", 8, '\n'));
+  ASSERT(ac.size == 2);
+  ASSERT(ccac_build(&ac, "ccc\n", 4, '\n'));
+  ASSERT(ac.size == 3);  /* build appends, it does not reset */
+  ASSERT(has_match(&ac, "aaa", 3));
+  ASSERT(has_match(&ac, "ccc", 3));
+  ccac_destroy(&ac);
+}
+
+TEST(deep_chain_single_match) {
+  enum { N = 4096 };
+  static char word[N + 1];
+  memset(word, 'a', N);
+  word[N] = '\0';
+
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_add(&ac, word, N, NULL));
+  ccac_match_t m[4]; int n = 4;
+  ASSERT(ccac_match(&ac, word, N, m, &n));
+  ASSERT(n == 1);
+  ASSERT(m[0].s == 0 && m[0].e == N);
+  ccac_destroy(&ac);
+}
+
+/* ── invalid UTF-8 ────────────────────────────────────────────────────── */
+
+TEST(invalid_utf8_text) {
+  ccac_t ac; ccac_init(&ac);
+  ccac_build(&ac, "hello\n", 6, '\n');
+  ccac_match_t m[4]; int n = 4;
+  ASSERT(!ccac_match(&ac, "xx\xFFhello", 8, m, &n));
+  ASSERT(n == 0);
+  ccac_destroy(&ac);
+}
+
+TEST(invalid_utf8_dict) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_build(&ac, "hello\n", 6, '\n'));
+  ASSERT(ac.size == 1);
+
+  const char bad[] = "\xFFzz\nabc\n";
+  ASSERT(!ccac_build(&ac, bad, sizeof(bad) - 1, '\n'));
+  ASSERT(ac.size == 1);              /* atomic: nothing inserted */
+  ASSERT(has_match(&ac, "hello", 5)); /* old dictionary intact */
+  ASSERT(!has_match(&ac, "abc", 3));
+  ccac_destroy(&ac);
+}
+
+TEST(invalid_utf8_add) {
+  ccac_t ac; ccac_init(&ac);
+  ccac_build(&ac, "hello\n", 6, '\n');
+  bool dup = true;
+  ASSERT(!ccac_add(&ac, "\xFF", 1, &dup));
+  ASSERT(!dup);
+  ASSERT(ac.size == 1);
+  ccac_destroy(&ac);
+}
+
 /* ── main ─────────────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -306,6 +405,16 @@ int main(void) {
 
   RUN(single_char);
   RUN(repeated_pattern);
+
+  RUN(output_link_order);
+  RUN(add_suffix_after_longer);
+  RUN(add_new_path);
+  RUN(build_appends);
+  RUN(deep_chain_single_match);
+
+  RUN(invalid_utf8_text);
+  RUN(invalid_utf8_dict);
+  RUN(invalid_utf8_add);
 
   RUN(build_null);
 

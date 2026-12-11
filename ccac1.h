@@ -5,13 +5,16 @@
 **  Aho-Corasick multi-pattern matching automaton  (ccmap variant).
 **
 **  Identical public API to ccac.h, but uses ccmap (red-black tree)
-**  instead of cchashmap for child-node storage.  See ccac.md 
-**  ：cchashmap vs ccmap" for the trade-off analysis.
+**  instead of cchashmap for child-node storage.  Search time is O(n + z)
+**  via output links, same as ccac.h.
 **
-**  ── ABI compatibility ──
+**  ── Compatibility ──
 **
-**    ccac_t, ccac_match_t, and all function signatures are byte-identical
-**    to ccac.h.  The two headers are drop-in replacements at link time.
+**    ccac_t, ccac_match_t, and all function signatures match ccac.h,
+**    so the two headers are source-compatible.  Their internal layouts
+**    (map and intrusive node) differ, however, so they are NOT
+**    ABI-compatible: never mix them across translation units or link
+**    objects built against different variants.
 **
 **  ── Usage ──
 **
@@ -31,8 +34,12 @@
 **    ccac_destroy(&ac);
 */
 
-#ifndef CCAC_H
-#define CCAC_H
+#ifndef CCAC1_H
+#define CCAC1_H
+
+#ifdef CCAC_H
+#error "Include either ccac.h (cchashmap) or ccac1.h (ccmap), not both."
+#endif
 
 #include <stdint.h>
 #include <stddef.h>
@@ -44,11 +51,15 @@
 
 #if defined(_MSC_VER) && !defined(__cplusplus)
   #define CCAC_INLINE static __inline
-#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
+#elif defined(__cplusplus) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L)
   #define CCAC_INLINE static inline
 #else
   #define CCAC_INLINE static
 #endif
+
+/* ── invalid-UTF-8 policy (same as ccac.h) ───────────────────────────── */
+
+/* #define CCAC_SKIP_INVALID_UTF8 */
 
 /* ── child-node container: ccmap (red-black tree) ────────────────────── */
 
@@ -60,7 +71,7 @@ extern "C" {
 #endif
 
 /* ════════════════════════════════════════════════════════════════════════
-**  Types  (ABI-identical to ccac.h)
+**  Types  (same public API as ccac.h)
 ** ════════════════════════════════════════════════════════════════════════ */
 
 /**
@@ -78,6 +89,7 @@ typedef struct ccac_word_node {
   ccmap_t                 map; /**< children keyed by codepoint (red-black tree) */
   ccmap_node_t           node; /**< intrusive link in parent's ccmap */
   struct ccac_word_node *fail; /**< failure link (reference only, not owned) */
+  struct ccac_word_node *out;  /**< nearest terminal suffix (output link) */
   struct ccac_word_node *next; /**< linked-list link for cleanup tracking */
 } ccac_word_node_t;
 
@@ -92,6 +104,7 @@ typedef struct ccac {
   ccac_word_node_t   *root;    /**< root node (word=0, len=0, fail=root) */
   ccac_word_node_t   *nlist;   /**< head of allocated-node linked list */
   size_t              size;    /**< unique word count */
+  bool                dirty;   /**< links need rebuilding before search */
 } ccac_t;
 
 /**
@@ -187,20 +200,48 @@ CCAC_INLINE void ccac_destroy(ccac_t *ac) {
 }
 
 /* ════════════════════════════════════════════════════════════════════════
-**  Internal: insert one UTF-8 word into trie (no fail-link update)
+**  Internal: whole-word UTF-8 validation (no partial trie mutation)
 ** ════════════════════════════════════════════════════════════════════════ */
 
-CCAC_INLINE bool ccac_insert_one(ccac_t *ac, const char *word,
-                                 size_t word_len, bool *dup) {
+CCAC_INLINE bool ccac_valid_utf8(const char *s, size_t len) {
+  const char *p = s;
+  const char *end = s + len;
+  while (p < end) {
+    uint32_t cp;
+    size_t rem = (size_t)(end - p);
+    int n = ccunicode_to_codepoint(p, (int)(rem > 4 ? 4 : rem), &cp);
+    if (n <= 0) return false;
+    p += n;
+  }
+  return true;
+}
+
+/* ════════════════════════════════════════════════════════════════════════
+**  Internal: insert one UTF-8 word into the trie (no link update)
+**
+**  Returns 1 if a new word was added, 0 if it was already present,
+**  -1 on invalid UTF-8, and -2 on allocation failure.  Fail/output
+**  links are rebuilt lazily by the caller (ccac_build/ccac_match).
+** ════════════════════════════════════════════════════════════════════════ */
+
+CCAC_INLINE int ccac_insert_one(ccac_t *ac, const char *word,
+                                size_t word_len, bool *dup) {
   if (dup) *dup = false;
+  if (!ac || !ac->root || !word || word_len == 0) return -1;
+
+  /* Validate the whole word before mutating the trie, so a malformed
+     word never leaves a partial path behind. */
+  if (!ccac_valid_utf8(word, word_len)) return -1;
+
   ccac_word_node_t *cur = ac->root;
   const char *cp = word;
   const char *end = word + word_len;
 
   while (cp < end) {
     uint32_t codepoint;
-    int n = ccunicode_to_codepoint(cp, (int)(end - cp), &codepoint);
-    if (n <= 0) return false;
+    size_t rem = (size_t)(end - cp);
+    int n = ccunicode_to_codepoint(cp, (int)(rem > 4 ? 4 : rem), &codepoint);
+    if (n <= 0) return -1;  /* unreachable after validation */
     cp += n;
 
     ccmap_node_t *found = ccac_map_get(&cur->map, (uint32_t)codepoint);
@@ -208,35 +249,34 @@ CCAC_INLINE bool ccac_insert_one(ccac_t *ac, const char *word,
       cur = CCMAP_CONTAINER(found, ccac_word_node_t, node);
     } else {
       ccac_word_node_t *child = ccac_alloc_node(ac, (uint32_t)codepoint);
-      if (!child) return false;
+      if (!child) return -2;
       ccmap_insert(&cur->map, &child->node, NULL);
       cur = child;
     }
   }
 
-  if (cur != ac->root && cur->len == 0) {
-    cur->len = (uint32_t)word_len;
-    ac->size++;
-    return true;
+  if (cur == ac->root || cur->len > 0) {
+    if (dup) *dup = true;
+    return 0;  /* already present */
   }
-  if (dup && cur != ac->root && cur->len > 0) *dup = true;
-  return false;
+
+  cur->len = (uint32_t)word_len;
+  ac->size++;
+  return 1;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
-**  Internal: rebuild all failure links via BFS
+**  Internal: rebuild all failure/output links via BFS
 ** ════════════════════════════════════════════════════════════════════════ */
 
 CCAC_INLINE bool ccac_rebuild_fail(ccac_t *ac) {
+  if (!ac || !ac->root) return false;
   if (ac->size == 0) return true;
 
-  /* reset all fail links and count nodes — single pass */
+  /* Count nodes first, so a queue allocation failure leaves the
+     automaton untouched (its previous links stay valid). */
   size_t node_count = 0;
-  for (ccac_word_node_t *n = ac->nlist; n; n = n->next) {
-    n->fail = NULL;
-    node_count++;
-  }
-  ac->root->fail = ac->root;
+  for (ccac_word_node_t *n = ac->nlist; n; n = n->next) node_count++;
 
   size_t qcap = node_count < 4 ? 4 : node_count;
   ccac_word_node_t **queue = (ccac_word_node_t **)malloc(
@@ -244,13 +284,21 @@ CCAC_INLINE bool ccac_rebuild_fail(ccac_t *ac) {
   if (!queue) return false;
   size_t qhead = 0, qtail = 0;
 
+  /* reset all links (root is self-referencing, others → NULL) */
+  for (ccac_word_node_t *n = ac->nlist; n; n = n->next) {
+    n->fail = NULL;
+    n->out = NULL;
+  }
+  ac->root->fail = ac->root;
+
 #define QPUSH(n)  queue[qtail++] = (n)
 
-  /* root's children: fail = root */
+  /* root's children: fail = root, no terminal suffix */
   for (ccmap_node_t *cn = ccmap_begin(&ac->root->map);
        cn != ccmap_end(&ac->root->map); cn = ccmap_next(cn)) {
     ccac_word_node_t *c = CCMAP_CONTAINER(cn, ccac_word_node_t, node);
     c->fail = ac->root;
+    c->out = NULL;
     QPUSH(c);
   }
 
@@ -272,6 +320,7 @@ CCAC_INLINE bool ccac_rebuild_fail(ccac_t *ac) {
       c->fail = (fn && fn != &c->node)
                   ? CCMAP_CONTAINER(fn, ccac_word_node_t, node)
                   : ac->root;
+      c->out = (c->fail->len > 0) ? c->fail : c->fail->out;
 
       QPUSH(c);
     }
@@ -290,15 +339,22 @@ CCAC_INLINE bool ccac_rebuild_fail(ccac_t *ac) {
  * Build the automaton from a delimited UTF-8 word list.
  *
  * Parses `words` into segments separated by `delimiter`, inserts each
- * unique word into the trie, then constructs failure links via BFS.
- * Duplicate words are silently ignored.
+ * unique word into the trie, then constructs failure/output links via
+ * one BFS pass.  Duplicate words are silently ignored.
+ *
+ * This function **adds to** the current automaton; it does not clear
+ * words inserted by earlier calls.  Call @ref ccac_destroy followed by
+ * @ref ccac_init to start from an empty dictionary.
  *
  * @param ac         initialised automaton (from @ref ccac_init)
  * @param words      UTF-8 encoded word list
  * @param len        byte length of `words`
- * @param delimiter  character that separates words (e.g. `'\\n'`, `','`, `'|'`)
- * @return           true on success, false on invalid arguments or
- *                   allocation failure
+ * @param delimiter  single-byte separator (e.g. `'\\n'`, `','`, `'|'`)
+ * @return           true on success.  On invalid UTF-8 the default
+ *                   build is aborted without modifying the automaton;
+ *                   define `CCAC_SKIP_INVALID_UTF8` to skip bad words
+ *                   instead.  Also false on invalid arguments or
+ *                   allocation failure.
  */
 CCAC_INLINE bool ccac_build(ccac_t *ac, const char *words, size_t len,
                             int delimiter) {
@@ -308,16 +364,50 @@ CCAC_INLINE bool ccac_build(ccac_t *ac, const char *words, size_t len,
   const char *p   = words;
   const char *end = words + len;
 
+#ifndef CCAC_SKIP_INVALID_UTF8
+  /* Strict mode: validate the whole list first, so a malformed word
+     aborts the build without touching the existing automaton. */
+  {
+    const char *v = words;
+    while (v < end) {
+      const char *seg = v;
+      while (v < end && (unsigned char)*v != (unsigned char)delimiter) v++;
+      size_t seg_len = (size_t)(v - seg);
+      if (v < end) v++;
+      if (seg_len > 0 && !ccac_valid_utf8(seg, seg_len)) return false;
+    }
+  }
+#endif
+
   while (p < end) {
     const char *seg = p;
     while (p < end && (unsigned char)*p != (unsigned char)delimiter) p++;
     size_t seg_len = (size_t)(p - seg);
     if (p < end) p++;
     if (seg_len == 0) continue;
-    ccac_insert_one(ac, seg, seg_len, NULL);
+
+    int r = ccac_insert_one(ac, seg, seg_len, NULL);
+    if (r == -1) {
+#ifdef CCAC_SKIP_INVALID_UTF8
+      continue;  /* skip malformed word */
+#else
+      /* Validation pass above should have caught this. */
+      ac->dirty = true;
+      ccac_rebuild_fail(ac);
+      return false;
+#endif
+    }
+    if (r == -2) {
+      /* Allocation failure: restore consistent links and fail. */
+      ac->dirty = true;
+      ccac_rebuild_fail(ac);
+      return false;
+    }
   }
 
-  return ccac_rebuild_fail(ac);
+  bool ok = ccac_rebuild_fail(ac);
+  if (ok) ac->dirty = false;
+  return ok;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -327,8 +417,10 @@ CCAC_INLINE bool ccac_build(ccac_t *ac, const char *words, size_t len,
 /**
  * Add a single word to an already-built automaton.
  *
- * Inserts the word into the trie and rebuilds all failure links.
- * This is safe to call between @ref ccac_match invocations.
+ * Inserts the word into the trie; fail/output links are rebuilt lazily
+ * before the next @ref ccac_match, so consecutive adds only pay for
+ * trie insertion.  This is safe to call between @ref ccac_match
+ * invocations (but not concurrently with them).
  *
  * @param ac    built automaton
  * @param word  UTF-8 encoded word
@@ -336,17 +428,19 @@ CCAC_INLINE bool ccac_build(ccac_t *ac, const char *words, size_t len,
  * @param dup   optional out-parameter: set to `true` if the word already
  *              existed, `false` otherwise (may be NULL)
  * @return      `true` if the word was added (new), `false` on duplicate
- *              (`*dup` set to true) or error (`*dup` set to false)
+ *              (`*dup` set to true), invalid UTF-8, or allocation error
+ *              (`*dup` set to false)
  */
 CCAC_INLINE bool ccac_add(ccac_t *ac, const char *word, size_t len,
                           bool *dup) {
-  if (!ac || !ac->root || !word || len == 0) {
-    if (dup) *dup = false;
-    return false;
-  }
-  if (!ccac_insert_one(ac, word, len, dup))
-    return false;
-  return ccac_rebuild_fail(ac);
+  if (dup) *dup = false;
+  if (!ac || !ac->root || !word || len == 0) return false;
+
+  int r = ccac_insert_one(ac, word, len, dup);
+  if (r <= 0) return false;  /* duplicate or error */
+
+  ac->dirty = true;
+  return true;
 }
 
 /* ════════════════════════════════════════════════════════════════════════
@@ -356,7 +450,13 @@ CCAC_INLINE bool ccac_add(ccac_t *ac, const char *word, size_t len,
 /**
  * Search `text` for dictionary words.
  *
- * Runs the Aho-Corasick automaton over the UTF-8 input.
+ * Runs the Aho-Corasick automaton over the UTF-8 input.  Scanning and
+ * failure transitions are O(n); matches are reported through output
+ * links in O(z), so total time is O(n + z), independent of the deepest
+ * dictionary word.
+ *
+ * If ccac_add() was called since the last search, pending fail/output
+ * links are rebuilt once at the start of this call.
  *
  * Two modes:
  *
@@ -368,17 +468,27 @@ CCAC_INLINE bool ccac_add(ccac_t *ac, const char *word, size_t len,
  * then returns.  `*nmatch` receives 1 if any word was found, 0 if none.
  * Use this for a cheap "does the text contain any blocked word?" check.
  *
+ * Malformed UTF-8 makes the call return false with `*nmatch = 0`
+ * (discarding any partial results).  Define `CCAC_SKIP_INVALID_UTF8`
+ * to skip bad bytes and keep scanning instead.
+ *
  * @param ac       built automaton
  * @param text     UTF-8 encoded text to scan
  * @param len      byte length of `text`
  * @param matches  output buffer, or NULL for existence-only check
  * @param nmatch   [in] capacity of `matches`  [out] matches written
- * @return         true on success, false on invalid arguments
+ * @return         true on success, false on invalid arguments or
+ *                 malformed UTF-8
  */
 CCAC_INLINE bool ccac_match(ccac_t *ac, const char *text, size_t len,
                            ccac_match_t *matches, int *nmatch) {
   if (!ac || !ac->root || !text || !nmatch || *nmatch < 0) return false;
   if (len == 0) { *nmatch = 0; return true; }
+
+  if (ac->dirty) {
+    if (!ccac_rebuild_fail(ac)) { *nmatch = 0; return false; }
+    ac->dirty = false;
+  }
 
   int max_match = *nmatch;
   int count = 0;
@@ -388,8 +498,19 @@ CCAC_INLINE bool ccac_match(ccac_t *ac, const char *text, size_t len,
 
   while (byte_pos < len) {
     uint32_t codepoint;
-    int n = ccunicode_to_codepoint(text + byte_pos, (int)(len - byte_pos), &codepoint);
-    if (n <= 0) break;
+    size_t rem = len - byte_pos;
+    int n = ccunicode_to_codepoint(text + byte_pos,
+                                   (int)(rem > 4 ? 4 : rem), &codepoint);
+    if (n <= 0) {
+#ifdef CCAC_SKIP_INVALID_UTF8
+      cur = ac->root;
+      byte_pos++;
+      continue;
+#else
+      *nmatch = 0;
+      return false;
+#endif
+    }
 
     /* follow fail links until we find a child or reach root */
     while (cur != ac->root &&
@@ -404,10 +525,10 @@ CCAC_INLINE bool ccac_match(ccac_t *ac, const char *text, size_t len,
       cur = ac->root;
     }
 
-    /* collect matches ending at this position (output chain) */
+    /* collect matches ending at this position (output links) */
     {
       ccac_word_node_t *tmp = cur;
-      while (tmp != ac->root) {
+      while (tmp) {
         if (tmp->len > 0) {
           if (matches) {
             if (count >= max_match) goto done;
@@ -419,7 +540,7 @@ CCAC_INLINE bool ccac_match(ccac_t *ac, const char *text, size_t len,
           }
           count++;
         }
-        tmp = tmp->fail;
+        tmp = tmp->out;
       }
     }
 
@@ -440,4 +561,4 @@ CCAC_INLINE bool ccac_exists(ccac_t *ac, const char *s, size_t len) {
 }
 #endif
 
-#endif /* CCAC_H */
+#endif /* CCAC1_H */

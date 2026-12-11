@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fast stress-test text generator.  Usage: python3 gen_stress_text.py [words_file] [out] [MB]"""
-import sys, random, os
+import sys, random, os, codecs
 
 random.seed(123)
 wf = sys.argv[1] if len(sys.argv) > 1 else "words.zh.txt"
@@ -32,24 +32,14 @@ while len(buf) < target:
     else:
         buf.extend(random.choice(PUNCT))
 
-# truncate to valid UTF-8 boundary
+# truncate to a valid UTF-8 boundary
 buf = buf[:target]
-# strip incomplete multi-byte sequence at end
-while len(buf) > 0 and (buf[-1] & 0xC0) == 0x80:
-    buf.pop()
-if len(buf) > 0 and buf[-1] >= 0xC0:
-    # check if it's a starter byte for an incomplete sequence
-    seq_len = 1
-    if (buf[-1] & 0xE0) == 0xC0: seq_len = 2
-    elif (buf[-1] & 0xF0) == 0xE0: seq_len = 3
-    elif (buf[-1] & 0xF8) == 0xF0: seq_len = 4
-    # count continuation bytes available
-    cnt = 0
-    for i in range(len(buf)-2, -1, -1):
-        if (buf[i] & 0xC0) == 0x80: cnt += 1
-        else: break
-    if cnt + 1 < seq_len:
-        for _ in range(cnt + 1): buf.pop()
+# final=False leaves an incomplete trailing sequence in the decoder's
+# internal buffer and returns only complete characters.  The previous
+# hand-rolled scan could miscount a starter byte preceded by another
+# character's continuation bytes.
+dec = codecs.getincrementaldecoder("utf-8")("strict")
+buf = bytearray(dec.decode(bytes(buf), final=False).encode("utf-8"))
 
 with open(out, "wb") as f:
     f.write(buf)

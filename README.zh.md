@@ -4,19 +4,21 @@
 
 **语言:** 中文 | [English](README.md)
 
+[![CI](https://github.com/CandyMi/ccac/actions/workflows/ci.yml/badge.svg)](https://github.com/CandyMi/ccac/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-BSD%203--Clause-blue.svg)](LICENSE)
 [![C99](https://img.shields.io/badge/C-99%2B-green.svg)](ccac.h)
 
 ## 特性
 
-- **O(n) 搜索时间** — 与字典大小无关，仅取决于文本长度
+- **O(n + z) 搜索时间** — `n` 为文本字节数，`z` 为匹配数；与字典大小和最长的词深度均无关（通过 output link 输出匹配）
 - **原生 UTF-8 支持** — UCS-4 编解码器（来自 ccalg 子模块），正确处理中文、emoji 等多字节字符
-- **双后端容器** — 哈希表 (`ccac.h`) 或红黑树 (`ccac1.h`)，ABI 兼容可按需替换
+- **双后端容器** — 哈希表 (`ccac.h`) 或红黑树 (`ccac1.h`)，源码级 API 兼容（**非 ABI 兼容**，不要在多个编译单元混用）
 - **两种搜索模式** — 记录模式（收集所有匹配）和检测模式（仅判断是否存在）
-- **增量构建** — 支持 `ccac_build` 批量构建和 `ccac_add` 动态追加词汇
-- **自定义分隔符** — 词表支持任意分隔符（换行、逗号、竖线等）
-- **零外部依赖** — 仅依赖 C 标准库，容器通过 git submodule 引入
+- **低成本增量添加** — `ccac_add` 为 O(词长)，fail/output 链接在下次搜索前惰性重建一次
+- **自定义分隔符** — 词表支持任意单字节分隔符（换行、逗号、竖线等）
+- **无系统依赖** — 仅依赖 C 标准库，所需容器通过 git submodule 内置在 `3rd/ccalg`
 - **跨平台** — C99+ / C11 / C++ / MSVC，`-Wall -Wextra` 零警告
+- **默认严格** — 非法 UTF-8 返回 `false`，不再静默截断结果；可定义 `CCAC_SKIP_INVALID_UTF8` 选择跳过
 
 ## 快速开始
 
@@ -65,9 +67,8 @@ cmake --build build -j4
 # 运行全部测试
 ctest --test-dir build --output-on-failure
 
-# 一键构建 + 测试
+# 一键构建 + 运行全部测试（check 目标内部会调用 ctest）
 cmake --build build --target check -j4
-ctest --test-dir build --output-on-failure
 
 # Benchmark（需要 PCRE2）
 cmake --build build --target bench
@@ -105,8 +106,8 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 |------|------|
 | `ccac_init(ac)` | 初始化自动机 |
 | `ccac_destroy(ac)` | 释放所有资源 |
-| `ccac_build(ac, words, len, delim)` | 从分隔符词表批量构建 |
-| `ccac_add(ac, word, len, &dup)` | 动态追加单个词 |
+| `ccac_build(ac, words, len, delim)` | 追加分隔符词表（**不会**清空已有词） |
+| `ccac_add(ac, word, len, &dup)` | 添加单个词；链接在下次搜索前惰性重建 |
 | `ccac_match(ac, text, len, matches, &nmatch)` | 搜索文本 |
 
 `ccac_match` 两种模式：
@@ -115,6 +116,15 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 |-----------|------|
 | `!= NULL` | 记录模式 — 写入最多 `*nmatch` 条结果到缓冲区 |
 | `== NULL` | 检测模式 — 命中即返回，`*nmatch` = 1 找到 / 0 未找到 |
+
+### 错误处理
+
+默认拒绝非法 UTF-8：`ccac_build`、`ccac_add`、`ccac_match` 返回 `false`，
+`ccac_match` 同时将 `*nmatch` 置 0。`ccac_build` 会先校验整个词表，因此
+非法词不会造成部分写入。定义 `CCAC_SKIP_INVALID_UTF8` 可在包含头文件前
+选择跳过非法字节/词并继续。
+
+要重置词典，调用 `ccac_destroy` 后再调用 `ccac_init`。
 
 ### 匹配结果
 
@@ -143,28 +153,35 @@ printf("%.*s\n", (int)(match.e - match.s), text + match.s);
 | | `ccac.h` | `ccac1.h` |
 |---|---|---|
 | 子节点容器 | `cchashmap`（哈希表） | `ccmap`（红黑树） |
-| 查找复杂度 | O(1) 平均 | O(log n) |
+| 查找复杂度 | O(1) 平均 | O(log σ)，σ = 每个节点的子节点数 |
 | 内存分配 | 桶数组（自动扩容） | 零内部分配 |
 | 适用场景 | 字符集大、追求速度 | 内存受限、节点数少 |
 
-两者类型和函数签名完全一致，更换 `#include` 即可切换。
+两个头文件暴露**相同的公开 API**，切换只需改一行 `#include`。但内部布局
+不同（哈希表 vs 红黑树），因此它们是**源码级兼容，而非 ABI 兼容**：
+每个编译单元只能包含其中一个变体，也不要把不同变体编译出的目标文件链接
+在一起。
 
 ## 文件结构
 
 ```
 ccac/
 ├── ccac.h           # 哈希表变体
-├── ccac1.h          # 红黑树变体（ABI 兼容）
+├── ccac1.h          # 红黑树变体（源码兼容）
 ├── 3rd/ccalg/       # [git submodule] 容器 + unicode 编解码器
+├── 3rd/utf8proc/    # [git submodule] 仅用于编解码器基准对比
 ├── CMakeLists.txt   # 构建系统
 ├── AGENTS.md        # AI Agent 规范参考
+├── docs/
+│   └── ac-diagrams.md
 ├── tests/           # 测试套件
 │   ├── test_ccac.c
 │   ├── test_ccac_robust.c
 │   ├── test_ccac_stress.c
 │   └── test_unicode.c
 ├── bench/           # 性能对比
-│   └── bench_ccac.c
+│   ├── bench_ccac.c
+│   └── bench_codec.c
 └── scripts/         # 数据生成
     ├── gen_words.py
     └── gen_stress_text.py
@@ -172,15 +189,17 @@ ccac/
 
 ## 性能
 
-50,000 中文词 / 3 MB 文本（Apple M1）：
+参考测试（Apple x86_64，Clang `-O2`），50,000 中文词 / 3 MB 文本：
 
 | 指标 | 数值 |
 |------|------|
-| 构建速度 | 469,867 词/秒 |
-| 搜索吞吐量 | 63.2 MB/s |
+| 构建速度 | 约 555,000 词/秒（50k 词约 90 ms） |
+| 搜索吞吐量 | 约 48 MB/s（102,750 个匹配约 62 ms） |
 | 召回率 | 100% |
-| vs naive (strstr) 投影 | **2,357×** 更快 |
-| vs PCRE2（封顶） | **1.6×** 更快 |
+| 搜索复杂度 | O(n + z)，与字典大小和词深度无关 |
+
+具体数值随硬件变化。可在本机运行 `cmake --build build --target bench`
+与 naive `strstr`、PCRE2 做对比。
 
 ## 工作原理
 
@@ -268,6 +287,12 @@ sequenceDiagram
 ### 失败链接
 
 从根节点一次 BFS 构建：对每个节点 `v` 及其在码点 `x` 上的子节点 `c`，沿 `v->fail` 上溯直到找到含 `x` 子节点的节点（或根），然后设置 `c->fail`。总耗时 O(节点数)。
+
+### 输出链接
+
+每个节点还保存 `out`，指向失败链上最近的终端节点。搜索时只沿 `out` 链
+输出匹配，因此即使词典包含很长的词，扫描仍为 O(n + z)。`out` 在同一次
+BFS 中填充，每个节点只多一个指针。
 
 ### ccunicode.h 编解码器（来自 ccalg）
 

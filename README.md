@@ -2,6 +2,7 @@
 
 Aho-Corasick multi-pattern keyword matching library — header-only C implementation.
 
+[![CI](https://github.com/CandyMi/ccac/actions/workflows/ci.yml/badge.svg)](https://github.com/CandyMi/ccac/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-BSD%203--Clause-blue.svg)](LICENSE)
 [![C99](https://img.shields.io/badge/C-99%2B-green.svg)](ccac.h)
 
@@ -9,14 +10,15 @@ Aho-Corasick multi-pattern keyword matching library — header-only C implementa
 
 ## Features
 
-- **O(n) search time** — independent of dictionary size, linear in text length only
+- **O(n + z) search time** — `n` = text bytes, `z` = matches; independent of dictionary size *and* deepest word length (matches are emitted via output links)
 - **Native UTF-8** — UCS-4 codec (via ccalg submodule), correct handling of CJK, emoji, and all Unicode planes
-- **Two backends** — hash-map (`ccac.h`) or red-black tree (`ccac1.h`), ABI-compatible drop-ins
+- **Two backends** — hash-map (`ccac.h`) or red-black tree (`ccac1.h`), source-compatible drop-ins (not ABI-compatible — do not mix them across translation units)
 - **Two search modes** — record mode (collect all matches) and test mode (existence-only check)
-- **Incremental build** — batch `ccac_build` plus dynamic `ccac_add` for live updates
-- **Custom delimiters** — word lists accept any delimiter (newline, comma, pipe, etc.)
-- **Zero external dependencies** — only the C standard library; required containers are bundled
+- **Cheap incremental add** — `ccac_add` costs O(word length); fail/output links are rebuilt lazily once before the next search
+- **Custom delimiters** — word lists accept any single-byte delimiter (newline, comma, pipe, etc.)
+- **No system dependencies** — only the C standard library; required containers are vendored in `3rd/ccalg`
 - **Cross-platform** — C99+ / C11 / C++ / MSVC, `-Wall -Wextra` clean
+- **Strict by default** — malformed UTF-8 returns `false` instead of silently truncating results; opt into skipping with `CCAC_SKIP_INVALID_UTF8`
 
 ## Quick Start
 
@@ -65,9 +67,8 @@ cmake --build build -j4
 # Run all tests
 ctest --test-dir build --output-on-failure
 
-# One-shot: build + test
+# One-shot: build + run all tests (check invokes ctest itself)
 cmake --build build --target check -j4
-ctest --test-dir build --output-on-failure
 
 # Benchmark (needs PCRE2)
 cmake --build build --target bench
@@ -105,8 +106,8 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 |----------|-------------|
 | `ccac_init(ac)` | Initialize the automaton |
 | `ccac_destroy(ac)` | Release all resources |
-| `ccac_build(ac, words, len, delim)` | Bulk-build from a delimited word list |
-| `ccac_add(ac, word, len, &dup)` | Add a single word dynamically |
+| `ccac_build(ac, words, len, delim)` | Append a delimited word list (does **not** clear existing words) |
+| `ccac_add(ac, word, len, &dup)` | Add one word; links are rebuilt lazily before the next search |
 | `ccac_match(ac, text, len, matches, &nmatch)` | Search text for dictionary words |
 
 **`ccac_match` modes:**
@@ -115,6 +116,16 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 |-----------|----------|
 | `!= NULL` | Record mode — writes up to `*nmatch` results into the buffer |
 | `== NULL` | Test mode — returns on first match; `*nmatch` = 1 if found, 0 if not |
+
+### Error handling
+
+Malformed UTF-8 is rejected by default: `ccac_build`, `ccac_add`, and
+`ccac_match` return `false`, and `ccac_match` sets `*nmatch = 0`.  `ccac_build`
+validates the whole list first, so a bad word does not partially modify the
+automaton.  Define `CCAC_SKIP_INVALID_UTF8` before including the header to
+skip invalid bytes/words and continue instead.
+
+To reset a dictionary, call `ccac_destroy` followed by `ccac_init`.
 
 ### Match result
 
@@ -143,28 +154,36 @@ printf("%.*s\n", (int)(match.e - match.s), text + match.s);
 | | `ccac.h` | `ccac1.h` |
 |---|---|---|
 | Child container | `cchashmap` (hash map) | `ccmap` (red-black tree) |
-| Lookup complexity | O(1) average | O(log n) |
+| Lookup complexity | O(1) average | O(log σ), σ = children per node |
 | Memory | Bucket array (auto-resize) | Zero internal allocation |
 | Best for | Large alphabets, raw speed | Memory-constrained, small node counts |
 
-Both headers expose **identical** types and function signatures — swap one `#include` to switch.
+Both headers expose the **same public API**, so switching is a one-line
+`#include` change.  Their internal layouts differ (hash-map vs red-black
+tree), so they are **source-compatible, not ABI-compatible**: include exactly
+one variant per translation unit and never link objects built against
+different variants.
 
 ## File Layout
 
 ```
 ccac/
 ├── ccac.h           # Variant A: hash-map backend
-├── ccac1.h          # Variant B: red-black tree backend (ABI-compatible)
+├── ccac1.h          # Variant B: red-black tree backend (source-compatible)
 ├── 3rd/ccalg/       # [git submodule] containers + unicode codec
+├── 3rd/utf8proc/    # [git submodule] codec benchmark baseline only
 ├── CMakeLists.txt   # Build system
 ├── AGENTS.md        # Canonical reference for AI coding agents
+├── docs/
+│   └── ac-diagrams.md
 ├── tests/           # Test suite
 │   ├── test_ccac.c
 │   ├── test_ccac_robust.c
 │   ├── test_ccac_stress.c
 │   └── test_unicode.c
 ├── bench/           # Benchmarks
-│   └── bench_ccac.c
+│   ├── bench_ccac.c
+│   └── bench_codec.c
 └── scripts/         # Data generation
     ├── gen_words.py
     └── gen_stress_text.py
@@ -172,15 +191,17 @@ ccac/
 
 ## Performance
 
-50,000 Chinese words / 3 MB text (Apple M1):
+Reference run (Apple x86_64, Clang `-O2`), 50,000 Chinese words / 3 MB text:
 
 | Metric | Value |
 |--------|-------|
-| Build speed | 469,867 words/sec |
-| Search throughput | 63.2 MB/s |
+| Build speed | ~555,000 words/sec (50k words in ~90 ms) |
+| Search throughput | ~48 MB/s (102,750 matches in ~62 ms) |
 | Recall | 100% |
-| vs naive (strstr) projected | **2,357×** faster |
-| vs PCRE2 capped | **1.6×** faster |
+| Search complexity | O(n + z), independent of dictionary size and word depth |
+
+Numbers vary by hardware.  Run `cmake --build build --target bench` for a
+comparison against naive `strstr` and PCRE2 on your machine.
 
 ## How It Works
 
@@ -268,6 +289,13 @@ Each node stores a single UCS-4 codepoint. Terminal nodes record the original UT
 ### Failure links
 
 Built in one BFS pass from the root: for each node `v` with child `c` on codepoint `x`, follow `v->fail` until a node with child `x` is found (or root), then set `c->fail` accordingly. Total time: O(number of nodes).
+
+### Output links
+
+Each node also stores `out`, the nearest terminal node on its failure chain.
+During search, matches are emitted by walking `out` links only, so the scan is
+O(n + z) even when the dictionary contains very long words.  `out` is filled
+in during the same BFS pass at the cost of one pointer per node.
 
 ### ccunicode.h codec (from ccalg)
 

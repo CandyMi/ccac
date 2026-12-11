@@ -52,8 +52,10 @@ int main(int argc, char **argv) {
   size_t dict_len;
   char *dict = read_file(word_file, &dict_len);
   if (!dict) { fprintf(stderr, "FAIL: cannot read %s\n", word_file); return 1; }
-  printf("      %zu bytes, ~%zu lines\n", dict_len,
-         dict_len > 0 ? (size_t)(dict[dict_len-1] == '\n') : 0);
+  size_t dict_lines = 0;
+  for (size_t i = 0; i < dict_len; i++)
+    if (dict[i] == '\n') dict_lines++;
+  printf("      %zu bytes, ~%zu words\n", dict_len, dict_lines);
 
   /* ── build automaton ──────────────────────────────────────────────── */
   printf("[2/4] Building AC automaton...\n");
@@ -81,8 +83,12 @@ int main(int argc, char **argv) {
   /* first pass: existence check (test mode) */
   int has_match = 0;
   t0 = now_ms();
-  ccac_match(&ac, text, text_len, NULL, &has_match);
+  bool scan_ok = ccac_match(&ac, text, text_len, NULL, &has_match);
   t1 = now_ms();
+  if (!scan_ok) {
+    fprintf(stderr, "FAIL: text is not valid UTF-8 (ccac_match returned false)\n");
+    free(text); ccac_destroy(&ac); return 1;
+  }
   printf("      test mode (any?): %s, %.0f ms\n",
          has_match ? "yes" : "no", (t1 - t0));
 
@@ -98,8 +104,12 @@ int main(int argc, char **argv) {
   if (!matches) { free(text); ccac_destroy(&ac); return 1; }
 
   t0 = now_ms();
-  ccac_match(&ac, text, text_len, matches, &nm);
+  bool match_ok = ccac_match(&ac, text, text_len, matches, &nm);
   t1 = now_ms();
+  if (!match_ok) {
+    fprintf(stderr, "FAIL: ccac_match failed during record pass\n");
+    free(matches); free(text); ccac_destroy(&ac); return 1;
+  }
 
   printf("      found: %d matches in %.0f ms (%.1f MB/s)\n",
          nm, t1 - t0,
@@ -110,7 +120,7 @@ int main(int argc, char **argv) {
   int ok = 0, bad = 0;
   /* sample up to 1000 matches for validation */
   int sample = nm < 1000 ? nm : 1000;
-  int step = nm / sample;
+  int step = sample > 0 ? nm / sample : 1;
   if (step < 1) step = 1;
   for (int i = 0; i < nm; i += step) {
     size_t s = matches[i].s;

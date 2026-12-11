@@ -13,7 +13,7 @@
 - **Author:** CandyMi
 - **Repository:** [github.com/CandyMi/ccac](https://github.com/CandyMi/ccac)
 - **Header-only.** No build system required to use — `#include` and go. CMake provided for tests + benchmarks.
-- **Core traits:** O(n) search time independent of dictionary size, UTF-8 natively supported via ccalg's `ccunicode.h`, two container backends (hashmap vs red-black tree).
+- **Core traits:** O(n + z) search time (n = text bytes, z = matches) independent of dictionary size and word depth via output links, UTF-8 natively supported via ccalg's `ccunicode.h`, two container backends (hashmap vs red-black tree).
 
 ---
 
@@ -22,7 +22,7 @@
 ```
 ccac/
 ├── ccac.h           # Variant A: cchashmap-backed automaton
-├── ccac1.h          # Variant B: ccmap-backed automaton (ABI-compatible drop-in)
+├── ccac1.h          # Variant B: ccmap-backed automaton (source-compatible)
 ├── 3rd/ccalg/       # Git submodule — containers + unicode codec
 │   ├── include/
 │   │   ├── cchashmap.h
@@ -30,18 +30,22 @@ ccac/
 │   │   ├── ccunicode.h
 │   │   └── ccvector.h
 │   └── ...
+├── 3rd/utf8proc/    # Git submodule — codec benchmark baseline only
 ├── AGENTS.md        # This file — canonical design spec & API reference
 ├── README.md        # English README (GitHub default)
 ├── README.zh.md     # Chinese README
 ├── LICENSE
 ├── CMakeLists.txt
+├── docs/
+│   └── ac-diagrams.md
 ├── tests/           # Unit tests (C)
 │   ├── test_ccac.c
 │   ├── test_ccac_robust.c
 │   ├── test_ccac_stress.c
 │   └── test_unicode.c
 ├── bench/           # Benchmarks
-│   └── bench_ccac.c
+│   ├── bench_ccac.c
+│   └── bench_codec.c
 └── scripts/         # Data-generation helpers
     ├── gen_words.py
     └── gen_stress_text.py
@@ -61,7 +65,7 @@ ccac/
 
 ### Two variants, one API
 
-`ccac.h` and `ccac1.h` expose **byte-identical public types and function signatures**. They differ only in the child-node container:
+`ccac.h` and `ccac1.h` expose the **same public API** (types and function signatures). Their internal layouts differ because the child-node container differs, so they are **source-compatible but not ABI-compatible** — include exactly one variant per translation unit:
 
 | Variant | Container | Lookup | Memory |
 | --- | --- | --- | --- |
@@ -94,6 +98,7 @@ typedef struct ccac {
   ccac_word_node_t *root;   // root trie node (word=0, len=0)
   ccac_word_node_t *nlist;  // linked list of all allocated nodes
   size_t            size;   // unique word count
+  bool              dirty;  // links need rebuilding before search
 } ccac_t;
 ```
 
@@ -116,6 +121,18 @@ bool ccac_match (ccac_t *ac, const char *text, size_t len,
 | --- | --- |
 | `!= NULL` | Record mode: writes up to `*nmatch` hits, stops at capacity |
 | `== NULL` | Test mode: returns on first match, `*nmatch` = 1 if found, 0 if not |
+
+### UTF-8 error policy
+
+By default malformed UTF-8 makes `ccac_build`, `ccac_add`, and `ccac_match`
+return `false` (with `*nmatch = 0` for match).  `ccac_build` validates the
+whole list before inserting, so a bad word does not partially modify the
+automaton.  Define `CCAC_SKIP_INVALID_UTF8` before including the header to
+skip invalid bytes/words and continue.  Input lengths are capped per decode
+call (at most 4 bytes), so inputs larger than `INT_MAX` are handled safely.
+
+`ccac_build` appends to the current automaton; it does not clear existing
+words.  Reset with `ccac_destroy` + `ccac_init`.
 
 ### ccunicode.h codec (from ccalg)
 
@@ -141,6 +158,7 @@ typedef struct ccac_word_node {
   <container> map; // child nodes keyed by codepoint
   <container_node_t> node; // intrusive link
   struct ccac_word_node *fail; // failure link (BFS-built)
+  struct ccac_word_node *out;  // nearest terminal suffix (output link)
   struct ccac_word_node *next; // cleanup linked-list link
 } ccac_word_node_t;
 ```
@@ -150,8 +168,14 @@ typedef struct ccac_word_node {
 BFS from root — for each node `v` with child `c` on codepoint `x`:
 1. Follow `v->fail` until a node with child `x` is found (or root)
 2. `c->fail` = that child, or root if none
+3. `c->out` = `c->fail` if it is terminal, else `c->fail->out`
 
-Time: O(total nodes).
+Time: O(total nodes).  During search, matches are emitted by walking `out`
+links only, so the total cost is O(n + z) instead of O(n × max word depth).
+
+`ccac_add` inserts into the trie and sets `ac->dirty`; the next
+`ccac_match` rebuilds fail/output links once (lazy rebuild).  This keeps
+consecutive adds cheap without exposing a partially-linked automaton.
 
 ---
 
@@ -197,6 +221,20 @@ git submodule update --init --recursive
 
 ## Build, Test, and Benchmark
 
+### CI
+
+`.github/workflows/ci.yml` runs on every push and pull request:
+
+- **build-test** matrix: Linux (GCC + Clang), macOS (AppleClang), Windows
+  (MSVC) — CMake build + full `ctest`.
+- **sanitizers**: Linux GCC with ASan + UBSan + LeakSanitizer over the full
+  suite.
+- **cpp-headers**: compiles and runs `tests/test_ccac.c` as C++17 against
+  both `ccac.h` and `ccac1.h`.
+
+The benchmark executable is built only when PCRE2 is found, so CI runners
+without PCRE2 still build and test the library.
+
 ### CMake (recommended)
 
 ```bash
@@ -210,9 +248,8 @@ cmake --build build -j4
 # Run all tests
 ctest --test-dir build --output-on-failure
 
-# Build + run everything (one-shot)
+# Build + run everything (one-shot; the check target runs ctest itself)
 cmake --build build --target check -j4
-ctest --test-dir build --output-on-failure
 
 # Benchmark (needs PCRE2)
 cmake --build build --target bench
@@ -228,10 +265,10 @@ All intermediate artifacts (objects, test binaries, generated data) stay inside 
 ```bash
 INC="-I. -I3rd/ccalg/include"   # ccalg headers from submodule
 
-# Codec tests (285 assertions)
+# Codec tests (287 assertions)
 cc -std=c99 -Wall -Wextra $INC -o test_unicode tests/test_unicode.c && ./test_unicode
 
-# Basic (46 assertions)
+# Basic (84 assertions)
 cc -std=c99 -Wall -Wextra $INC -o test_ccac tests/test_ccac.c && ./test_ccac
 
 # Robustness (~40k assertions)
@@ -252,10 +289,10 @@ cc -std=c99 -O2 $INC -o bench_ccac bench/bench_ccac.c -lpcre2-8
 
 | Test File | Assertions |
 | --- | --- |
-| `tests/test_unicode.c` | 285 |
-| `tests/test_ccac.c` | 46 |
+| `tests/test_unicode.c` | 287 |
+| `tests/test_ccac.c` | 84 |
 | `tests/test_ccac_robust.c` | ~40,482 |
-| `tests/test_ccac_stress.c` | Recall validation (39,403 embedded words) |
+| `tests/test_ccac_stress.c` | Recall validation (39,429 embedded words) |
 
 ---
 
@@ -272,8 +309,15 @@ cc -std=c99 -O2 $INC -o bench_ccac bench/bench_ccac.c -lpcre2-8
 - **AGENTS.md** is the canonical reference — keep it in sync with header changes.
 - **Macro prefixes are per-header.** `CCAC_` for ccac internals, `CCMAP_` for ccmap, etc.
 - **unicode codec** is provided by ccalg's `ccunicode.h` (via `3rd/ccalg/include/`).
-- **ccac.h and ccac1.h must remain ABI-compatible.** Same types, same signatures.
+- **ccac.h and ccac1.h must remain source-compatible.** Same public types and
+  signatures, but their internal layouts differ (cchashmap vs ccmap).  They
+  have distinct include guards (`CCAC_H` / `CCAC1_H`) and refuse to be
+  included together.
 - **All public functions are NULL-safe.**
+- **Malformed UTF-8 is an error by default.**  Keep the strict behavior and
+  the `CCAC_SKIP_INVALID_UTF8` opt-out in sync across both headers.
+- **Link construction is lazy only for `ccac_add`.**  `ccac_build` rebuilds
+  once at the end; `ccac_match` rebuilds if `ac->dirty` is set.
 - **New tests** go in `tests/` with the `test_ccac_*.c` naming pattern.
 
 ---

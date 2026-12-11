@@ -117,8 +117,8 @@ void test_rebuild_cycle(void) {
   for (int cyc=0; cyc<20; cyc++) {
     char tmp[256];
     sprintf(tmp, "word%d\n", cyc);
-    bool dup;
-    ccac_build(&ac, tmp, strlen(tmp), '\n'); (void)dup;
+    bool dup = false;
+    ccac_build(&ac, tmp, strlen(tmp), '\n');
     /* then add a few more */
     for (int j=0; j<5; j++) {
       char w[16]; sprintf(w, "add%d_%d", cyc, j);

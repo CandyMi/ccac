@@ -27,6 +27,11 @@ endif()
 if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
   add_compile_options(-Wall -Wextra)
 endif()
+if(MSVC)
+  # The tests use sprintf/strtok; silence MSVC's deprecated-CRT noise so
+  # the Windows build log stays readable.
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+endif()
 
 # ── git submodule: init if needed ───────────────────────────────────────
 if(NOT EXISTS "${PROJECT_SOURCE_DIR}/3rd/ccalg/include/cchashmap.h")
@@ -66,6 +71,17 @@ set_tests_properties(robust PROPERTIES LABELS "robust")
 #  Stress test — requires generated data files
 # ════════════════════════════════════════════════════════════════════════
 
+# Must be found before add_custom_command() expands ${Python3_EXECUTABLE};
+# otherwise the command starts with an empty argument and relies on the
+# script's shebang/executable bit (which fails on Windows).
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(NOT Python3_EXECUTABLE)
+  message(FATAL_ERROR
+    "Python3 is required to generate stress-test data.\n"
+    "Install Python 3, or configure a unit-test-only build by removing\n"
+    "the stress/bench targets from CMakeLists.txt.")
+endif()
+
 add_executable(test_ccac_stress tests/test_ccac_stress.c)
 
 # generate dictionary + stress text (one-shot)
@@ -96,9 +112,6 @@ add_test(NAME stress
 set_tests_properties(stress PROPERTIES LABELS "stress")
 add_dependencies(test_ccac_stress gen_stress_data)
 
-# ── find Python3 (for data generation) ──────────────────────────────────
-find_package(Python3 QUIET)
-
 # ════════════════════════════════════════════════════════════════════════
 #  Benchmark (optional — needs PCRE2)
 # ════════════════════════════════════════════════════════════════════════
@@ -108,9 +121,10 @@ if(PkgConfig_FOUND)
   pkg_check_modules(PCRE2 QUIET libpcre2-8)
 endif()
 
-add_executable(bench_ccac bench/bench_ccac.c)
-
 if(PCRE2_FOUND)
+  # bench_ccac.c includes <pcre2.h> unconditionally, so only build it when
+  # the dependency is actually available (CI runners often lack it).
+  add_executable(bench_ccac bench/bench_ccac.c)
   target_include_directories(bench_ccac PRIVATE ${PCRE2_INCLUDE_DIRS})
   target_link_libraries(bench_ccac PRIVATE ${PCRE2_LINK_LIBRARIES})
   target_compile_definitions(bench_ccac PRIVATE PCRE2_CODE_UNIT_WIDTH=8)
@@ -134,10 +148,12 @@ endif()
 #  Meta targets
 # ════════════════════════════════════════════════════════════════════════
 
-# convenience: build everything needed for tests
+# convenience: build everything needed for tests, then run ctest
 add_custom_target(check
+  COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -C $<CONFIG>
+  WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
   DEPENDS test_unicode test_ccac test_ccac_robust test_ccac_stress gen_stress_data
-  COMMENT "All test targets built.  Run: ctest --test-dir ${CMAKE_BINARY_DIR} --output-on-failure")
+  COMMENT "Building and running all tests")
 
 # install headers — ccac own + ccalg submodule (flat, same dir so #include "..." resolves)
 include(GNUInstallDirs)
