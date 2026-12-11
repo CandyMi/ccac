@@ -14,6 +14,7 @@ Aho-Corasick multi-pattern keyword matching library — header-only C implementa
 - **Native UTF-8** — UCS-4 codec (via ccalg submodule), correct handling of CJK, emoji, and all Unicode planes
 - **Two backends** — hash-map (`ccac.h`) or red-black tree (`ccac1.h`), source-compatible drop-ins (not ABI-compatible — do not mix them across translation units)
 - **Two search modes** — record mode (collect all matches) and test mode (existence-only check)
+- **Optional whitespace-insensitive matching** — `ccac_match_ignore_space` skips horizontal blanks (TAB, space, NBSP, U+3000, …) without advancing the automaton; an O(longest word) ring buffer restores original-text offsets
 - **Cheap incremental add** — `ccac_add` costs O(word length); fail/output links are rebuilt lazily once before the next search
 - **Custom delimiters** — word lists accept any single-byte delimiter (newline, comma, pipe, etc.)
 - **No system dependencies** — only the C standard library; required containers are vendored in `3rd/ccalg`
@@ -109,6 +110,9 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 | `ccac_build(ac, words, len, delim)` | Append a delimited word list (does **not** clear existing words) |
 | `ccac_add(ac, word, len, &dup)` | Add one word; links are rebuilt lazily before the next search |
 | `ccac_match(ac, text, len, matches, &nmatch)` | Search text for dictionary words |
+| `ccac_build_ignore_space(ac, words, len, delim)` | Build from a word list, removing horizontal blanks (empty automaton only) |
+| `ccac_add_ignore_space(ac, word, len, &dup)` | Add one word with horizontal blanks removed |
+| `ccac_match_ignore_space(ac, text, len, matches, &nmatch)` | Search while skipping horizontal blanks |
 
 **`ccac_match` modes:**
 
@@ -116,6 +120,28 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 |-----------|----------|
 | `!= NULL` | Record mode — writes up to `*nmatch` results into the buffer |
 | `== NULL` | Test mode — returns on first match; `*nmatch` = 1 if found, 0 if not |
+
+### Ignore-space mode
+
+Build the dictionary with `ccac_build_ignore_space` / `ccac_add_ignore_space`,
+then search with `ccac_match_ignore_space` (plain `ccac_match` forwards
+automatically):
+
+```c
+ccac_t ac; ccac_init(&ac);
+ccac_build_ignore_space(&ac, "hello world\n", 12, '\n');
+
+ccac_match_t m[4]; int n = 4;
+ccac_match_ignore_space(&ac, "he llo   world", 14, m, &n);
+/* n == 1, m[0] = {0, 14} — offsets include the interior blanks */
+
+ccac_destroy(&ac);
+```
+
+Only horizontal White_Space is skipped (TAB, space, NBSP, U+2000–U+200A,
+U+202F, U+205F, U+3000); line terminators still break a match.  Words are
+normalized on insertion, so the automaton must be empty when switching modes,
+and normal `ccac_build` / `ccac_add` are rejected afterwards.
 
 ### Error handling
 

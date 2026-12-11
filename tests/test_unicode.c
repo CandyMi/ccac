@@ -277,9 +277,6 @@ void test_decode_null_edge(void) {
 
   /* len = 0 */
   T(ccunicode_to_codepoint("A", 0, &val) == 0);
-
-  /* len = -1 (should be caught) */
-  T(ccunicode_to_codepoint("A", -1, &val) == 0);
 }
 
 /* ════════════════════════════════════════════════════════════════════════

@@ -98,6 +98,8 @@ typedef struct ccac {
   ccac_word_node_t *root;   // root trie node (word=0, len=0)
   ccac_word_node_t *nlist;  // linked list of all allocated nodes
   size_t            size;   // unique word count
+  uint32_t          max_word_len; // longest normalized word (UTF-8 bytes)
+  bool              ignore_space; // horizontal-whitespace-insensitive mode
   bool              dirty;  // links need rebuilding before search
 } ccac_t;
 ```
@@ -113,6 +115,14 @@ bool ccac_add    (ccac_t *ac, const char *word, size_t len, bool *dup);
 
 bool ccac_match (ccac_t *ac, const char *text, size_t len,
                   ccac_match_t *matches, int *nmatch);
+
+/* optional horizontal-whitespace-insensitive mode */
+bool ccac_build_ignore_space(ccac_t *ac, const char *words, size_t len,
+                             int delimiter);
+bool ccac_add_ignore_space  (ccac_t *ac, const char *word, size_t len,
+                             bool *dup);
+bool ccac_match_ignore_space(ccac_t *ac, const char *text, size_t len,
+                             ccac_match_t *matches, int *nmatch);
 ```
 
 #### ccac_match modes
@@ -121,6 +131,21 @@ bool ccac_match (ccac_t *ac, const char *text, size_t len,
 | --- | --- |
 | `!= NULL` | Record mode: writes up to `*nmatch` hits, stops at capacity |
 | `== NULL` | Test mode: returns on first match, `*nmatch` = 1 if found, 0 if not |
+
+#### Ignore-space mode
+
+`ccac_build_ignore_space` / `ccac_add_ignore_space` normalize each word by
+removing horizontal White_Space (`ccunicode_is_blank`: TAB, space, NBSP,
+U+1680, U+2000–U+200A, U+202F, U+205F, U+3000).  Line terminators are not
+ignored.  The automaton must be empty when switching; normal
+`ccac_build` / `ccac_add` are then rejected, and vice versa.
+
+`ccac_match_ignore_space` skips blanks without advancing the automaton, so
+`"he llo"` matches `"hello"`.  A ring buffer of `max_word_len` entries maps
+each normalized byte back to its original offset, giving O(longest word)
+memory and O(1) start lookup.  Match `s` / `e` refer to the original text and
+may span interior blanks.  Plain `ccac_match` forwards automatically for an
+automaton in ignore-space mode.
 
 ### UTF-8 error policy
 
@@ -136,18 +161,28 @@ words.  Reset with `ccac_destroy` + `ccac_init`.
 
 ### ccunicode.h codec (from ccalg)
 
-UTF-8 ↔ UCS-4 implementation from the ccalg submodule (`3rd/ccalg/include/ccunicode.h`):
+UTF-8 ↔ UCS-4 implementation from the ccalg submodule
+(`3rd/ccalg/include/ccunicode.h`, compliant with Unicode 18.0 / RFC 3629):
 
 | Function | Direction | Return |
 | --- | --- | --- |
-| `ccunicode_to_codepoint(str, len, &val)` | UTF-8 → UCS-4 | Bytes consumed (1–4), or 0 on error |
+| `ccunicode_to_codepoint(str, len, &val)` | UTF-8 → UCS-4 | Bytes consumed (1–4), or 0 on error (`len` is `size_t`) |
 | `ccunicode_from_codepoint(val, str, &len)` | UCS-4 → UTF-8 | `true` on success |
+
+Locale-independent character predicates for UCS-4 code points:
+`ccunicode_isspace` (Unicode White_Space), `ccunicode_is_blank` (horizontal
+space, line terminators excluded), `ccunicode_is_newline`,
+`ccunicode_is_control`, `ccunicode_is_ascii`, `ccunicode_is_surrogate`,
+`ccunicode_is_scalar`, `ccunicode_is_zero_width`, `ccunicode_is_bom`.
+Buffer helpers: `ccunicode_isspace_utf8`, `ccunicode_is_ascii_utf8`,
+`ccunicode_is_all_space`, `ccunicode_count`, `ccunicode_seq_len`,
+`ccunicode_verify`.
 
 Design:
 - ASCII fast path returns immediately without touching the lookup table
 - 256-byte first-byte classification table (eliminates if-else chain)
-- Unrolled switch with fall-through for continuation byte processing
-- Portable fallthrough macro (`ccunicode_fallthrough`) for GCC/Clang/MSVC
+- Table-driven multi-byte assembly with branchless validation
+- Portable fallthrough macro (`CCUNICODE_FALLTHROUGH`) for GCC/Clang/MSVC
 
 ### Internal: trie node
 
@@ -265,10 +300,10 @@ All intermediate artifacts (objects, test binaries, generated data) stay inside 
 ```bash
 INC="-I. -I3rd/ccalg/include"   # ccalg headers from submodule
 
-# Codec tests (287 assertions)
+# Codec tests (286 assertions)
 cc -std=c99 -Wall -Wextra $INC -o test_unicode tests/test_unicode.c && ./test_unicode
 
-# Basic (84 assertions)
+# Basic (126 assertions)
 cc -std=c99 -Wall -Wextra $INC -o test_ccac tests/test_ccac.c && ./test_ccac
 
 # Robustness (~40k assertions)
@@ -289,8 +324,8 @@ cc -std=c99 -O2 $INC -o bench_ccac bench/bench_ccac.c -lpcre2-8
 
 | Test File | Assertions |
 | --- | --- |
-| `tests/test_unicode.c` | 287 |
-| `tests/test_ccac.c` | 84 |
+| `tests/test_unicode.c` | 286 |
+| `tests/test_ccac.c` | 126 |
 | `tests/test_ccac_robust.c` | ~40,482 |
 | `tests/test_ccac_stress.c` | Recall validation (39,429 embedded words) |
 
@@ -318,6 +353,11 @@ cc -std=c99 -O2 $INC -o bench_ccac bench/bench_ccac.c -lpcre2-8
   the `CCAC_SKIP_INVALID_UTF8` opt-out in sync across both headers.
 - **Link construction is lazy only for `ccac_add`.**  `ccac_build` rebuilds
   once at the end; `ccac_match` rebuilds if `ac->dirty` is set.
+- **Ignore-space mode is opt-in and exclusive.**  `ccac_build_ignore_space` /
+  `ccac_add_ignore_space` normalize words with `ccunicode_is_blank`; normal
+  build/add are rejected on such automata (and vice versa).  The automaton
+  must be empty when switching, and `ccac_match_ignore_space` uses an
+  O(`max_word_len`) ring buffer.  Plain `ccac_match` forwards automatically.
 - **New tests** go in `tests/` with the `test_ccac_*.c` naming pattern.
 
 ---

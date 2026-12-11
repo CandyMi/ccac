@@ -373,6 +373,135 @@ TEST(invalid_utf8_add) {
   ccac_destroy(&ac);
 }
 
+/* ── ignore-space mode ────────────────────────────────────────────────── */
+
+TEST(ignore_space_basic) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_build_ignore_space(&ac, "hello world\n", 12, '\n'));
+  const char *t = "he llo   world";
+  ccac_match_t m[4]; int n = 4;
+  ASSERT(ccac_match_ignore_space(&ac, t, strlen(t), m, &n));
+  ASSERT(n == 1);
+  ASSERT(m[0].s == 0 && m[0].e == strlen(t));
+  ccac_destroy(&ac);
+}
+
+TEST(ignore_space_unicode_blank) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_build_ignore_space(&ac, "你好\n", 7, '\n'));
+  const char *t = "你　好";  /* U+3000 IDEOGRAPHIC SPACE */
+  ccac_match_t m[4]; int n = 4;
+  ASSERT(ccac_match_ignore_space(&ac, t, strlen(t), m, &n));
+  ASSERT(n == 1 && m[0].s == 0 && m[0].e == strlen(t));
+  ccac_destroy(&ac);
+}
+
+TEST(ignore_space_newline_is_boundary) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_build_ignore_space(&ac, "hello\n", 6, '\n'));
+  ccac_match_t m[4]; int n = 4;
+  ASSERT(ccac_match_ignore_space(&ac, "he\nllo", 6, m, &n));
+  ASSERT(n == 0);
+  ccac_destroy(&ac);
+}
+
+TEST(ignore_space_output_chain) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_build_ignore_space(&ac, "he\ne\n", 5, '\n'));
+  ccac_match_t m[8]; int n = 8;
+  ASSERT(ccac_match_ignore_space(&ac, "h e", 3, m, &n));
+  ASSERT(n == 2);
+  ASSERT(m[0].s == 0 && m[0].e == 3);
+  ASSERT(m[1].s == 2 && m[1].e == 3);
+  ccac_destroy(&ac);
+}
+
+TEST(ignore_space_test_mode_and_forward) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_build_ignore_space(&ac, "hello\n", 6, '\n'));
+
+  int n = 0;
+  ASSERT(ccac_match_ignore_space(&ac, "h e l l o", 9, NULL, &n));
+  ASSERT(n == 1);
+
+  ccac_match_t m[4]; n = 4;
+  ASSERT(ccac_match(&ac, "h e l l o", 9, m, &n));  /* forwards */
+  ASSERT(n == 1 && m[0].s == 0 && m[0].e == 9);
+  ccac_destroy(&ac);
+}
+
+TEST(ignore_space_mixing_rejected) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_build(&ac, "abc\n", 4, '\n'));
+  ASSERT(!ccac_build_ignore_space(&ac, "x y\n", 5, '\n'));
+  ASSERT(ac.size == 1);
+  ccac_destroy(&ac);
+}
+
+TEST(ignore_space_add) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_build_ignore_space(&ac, "abc\n", 4, '\n'));
+  ASSERT(!ccac_add(&ac, "d", 1, NULL));
+  ASSERT(ccac_add_ignore_space(&ac, "x y", 3, NULL));
+  ASSERT(ac.size == 2);
+
+  ccac_match_t m[4]; int n = 4;
+  ASSERT(ccac_match_ignore_space(&ac, "a b c x y", 9, m, &n));
+  ASSERT(n == 2);
+  ASSERT(m[0].s == 0 && m[0].e == 5);
+  ASSERT(m[1].s == 6 && m[1].e == 9);
+  ccac_destroy(&ac);
+}
+
+TEST(ignore_space_all_blank_word) {
+  ccac_t ac; ccac_init(&ac);
+  bool dup = true;
+  ASSERT(!ccac_add_ignore_space(&ac, "   ", 3, &dup));
+  ASSERT(!dup && ac.size == 0);
+  ccac_destroy(&ac);
+}
+
+TEST(ignore_space_capacity_limit) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_build_ignore_space(&ac, "a\nb\n", 4, '\n'));
+  ccac_match_t m[1]; int n = 1;
+  ASSERT(ccac_match_ignore_space(&ac, "a b", 3, m, &n));
+  ASSERT(n == 1);
+  ccac_destroy(&ac);
+}
+
+TEST(ignore_space_deep_word) {
+  enum { N = 1024 };
+  static char word[N + 1];
+  static char text[2 * N + 1];
+  memset(word, 'a', N);
+  word[N] = '\0';
+
+  size_t pos = 0;
+  for (int i = 0; i < N; i++) {
+    if (i > 0) text[pos++] = ' ';
+    text[pos++] = 'a';
+  }
+  text[pos] = '\0';
+
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_add_ignore_space(&ac, word, N, NULL));
+  ccac_match_t m[2]; int n = 2;
+  ASSERT(ccac_match_ignore_space(&ac, text, pos, m, &n));
+  ASSERT(n == 1 && m[0].s == 0 && m[0].e == pos);
+  ccac_destroy(&ac);
+}
+
+TEST(ignore_space_invalid_utf8) {
+  ccac_t ac; ccac_init(&ac);
+  ASSERT(ccac_build_ignore_space(&ac, "hello\n", 6, '\n'));
+  const char bad[] = "h\xFF" "ello";
+  ccac_match_t m[4]; int n = 4;
+  ASSERT(!ccac_match_ignore_space(&ac, bad, sizeof(bad) - 1, m, &n));
+  ASSERT(n == 0);
+  ccac_destroy(&ac);
+}
+
 /* ── main ─────────────────────────────────────────────────────────────── */
 
 int main(void) {
@@ -415,6 +544,18 @@ int main(void) {
   RUN(invalid_utf8_text);
   RUN(invalid_utf8_dict);
   RUN(invalid_utf8_add);
+
+  RUN(ignore_space_basic);
+  RUN(ignore_space_unicode_blank);
+  RUN(ignore_space_newline_is_boundary);
+  RUN(ignore_space_output_chain);
+  RUN(ignore_space_test_mode_and_forward);
+  RUN(ignore_space_mixing_rejected);
+  RUN(ignore_space_add);
+  RUN(ignore_space_all_blank_word);
+  RUN(ignore_space_capacity_limit);
+  RUN(ignore_space_deep_word);
+  RUN(ignore_space_invalid_utf8);
 
   RUN(build_null);
 

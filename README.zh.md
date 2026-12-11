@@ -14,6 +14,7 @@
 - **原生 UTF-8 支持** — UCS-4 编解码器（来自 ccalg 子模块），正确处理中文、emoji 等多字节字符
 - **双后端容器** — 哈希表 (`ccac.h`) 或红黑树 (`ccac1.h`)，源码级 API 兼容（**非 ABI 兼容**，不要在多个编译单元混用）
 - **两种搜索模式** — 记录模式（收集所有匹配）和检测模式（仅判断是否存在）
+- **可选的忽略空白匹配** — `ccac_match_ignore_space` 跳过横向空白（TAB、空格、NBSP、U+3000 等）而不推进自动机；O(最长词) 环形缓冲还原原文偏移
 - **低成本增量添加** — `ccac_add` 为 O(词长)，fail/output 链接在下次搜索前惰性重建一次
 - **自定义分隔符** — 词表支持任意单字节分隔符（换行、逗号、竖线等）
 - **无系统依赖** — 仅依赖 C 标准库，所需容器通过 git submodule 内置在 `3rd/ccalg`
@@ -109,6 +110,9 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 | `ccac_build(ac, words, len, delim)` | 追加分隔符词表（**不会**清空已有词） |
 | `ccac_add(ac, word, len, &dup)` | 添加单个词；链接在下次搜索前惰性重建 |
 | `ccac_match(ac, text, len, matches, &nmatch)` | 搜索文本 |
+| `ccac_build_ignore_space(ac, words, len, delim)` | 构建时移除横向空白（仅限空自动机） |
+| `ccac_add_ignore_space(ac, word, len, &dup)` | 添加单词并移除横向空白 |
+| `ccac_match_ignore_space(ac, text, len, matches, &nmatch)` | 搜索时跳过横向空白 |
 
 `ccac_match` 两种模式：
 
@@ -116,6 +120,26 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 |-----------|------|
 | `!= NULL` | 记录模式 — 写入最多 `*nmatch` 条结果到缓冲区 |
 | `== NULL` | 检测模式 — 命中即返回，`*nmatch` = 1 找到 / 0 未找到 |
+
+### 忽略空白模式
+
+用 `ccac_build_ignore_space` / `ccac_add_ignore_space` 构建字典，再用
+`ccac_match_ignore_space` 搜索（普通 `ccac_match` 会自动转发）：
+
+```c
+ccac_t ac; ccac_init(&ac);
+ccac_build_ignore_space(&ac, "hello world\n", 12, '\n');
+
+ccac_match_t m[4]; int n = 4;
+ccac_match_ignore_space(&ac, "he llo   world", 14, m, &n);
+/* n == 1，m[0] = {0, 14}，偏移区间包含内部空白 */
+
+ccac_destroy(&ac);
+```
+
+只跳过横向空白（TAB、空格、NBSP、U+2000–U+200A、U+202F、U+205F、U+3000），
+换行等行终止符仍会打断匹配。词在插入时被规范化，因此切换模式时自动机必须
+为空，切换后普通 `ccac_build` / `ccac_add` 会被拒绝。
 
 ### 错误处理
 
@@ -303,7 +327,7 @@ BFS 中填充，每个节点只多一个指针。
 | `ccunicode_to_codepoint(str, len, &val)` | UTF-8 → UCS-4 |
 | `ccunicode_from_codepoint(val, str, &len)` | UCS-4 → UTF-8 |
 
-性能设计：ASCII 快速路径、256 字节首字分类查表、fall-through switch 展开续字节处理。遵循 Unicode 17.0 / RFC 3629 规范。
+性能设计：ASCII 快速路径、256 字节首字分类查表、fall-through switch 展开续字节处理。遵循 Unicode 18.0 / RFC 3629 规范。
 
 ## 许可证
 

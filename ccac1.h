@@ -57,6 +57,13 @@
   #define CCAC_INLINE static
 #endif
 
+/* Match ccalg's container callbacks, which are noexcept under C++17. */
+#if defined(__cplusplus) && __cplusplus >= 201703L
+  #define CCAC_NOEXCEPT noexcept
+#else
+  #define CCAC_NOEXCEPT
+#endif
+
 /* ── invalid-UTF-8 policy (same as ccac.h) ───────────────────────────── */
 
 /* #define CCAC_SKIP_INVALID_UTF8 */
@@ -104,6 +111,8 @@ typedef struct ccac {
   ccac_word_node_t   *root;    /**< root node (word=0, len=0, fail=root) */
   ccac_word_node_t   *nlist;   /**< head of allocated-node linked list */
   size_t              size;    /**< unique word count */
+  uint32_t            max_word_len; /**< longest normalized word (UTF-8 bytes) */
+  bool                ignore_space; /**< build/scan skip horizontal white space */
   bool                dirty;   /**< links need rebuilding before search */
 } ccac_t;
 
@@ -124,7 +133,7 @@ typedef struct ccac_match {
 **  Internal: ccmap compare function (ordered by codepoint)
 ** ════════════════════════════════════════════════════════════════════════ */
 
-static int64_t ccac_cmp_fn(const ccmap_node_t *a, const ccmap_node_t *b) {
+static int64_t ccac_cmp_fn(const ccmap_node_t *a, const ccmap_node_t *b) CCAC_NOEXCEPT {
   uint32_t wa = CCMAP_CONTAINER(a, ccac_word_node_t, node)->word;
   uint32_t wb = CCMAP_CONTAINER(b, ccac_word_node_t, node)->word;
   return (int64_t)wa - (int64_t)wb;
@@ -209,7 +218,7 @@ CCAC_INLINE bool ccac_valid_utf8(const char *s, size_t len) {
   while (p < end) {
     uint32_t cp;
     size_t rem = (size_t)(end - p);
-    int n = ccunicode_to_codepoint(p, (int)(rem > 4 ? 4 : rem), &cp);
+    int n = ccunicode_to_codepoint(p, rem > 4 ? 4 : rem, &cp);
     if (n <= 0) return false;
     p += n;
   }
@@ -236,13 +245,19 @@ CCAC_INLINE int ccac_insert_one(ccac_t *ac, const char *word,
   ccac_word_node_t *cur = ac->root;
   const char *cp = word;
   const char *end = word + word_len;
+  size_t eff_len = 0;
 
   while (cp < end) {
     uint32_t codepoint;
     size_t rem = (size_t)(end - cp);
-    int n = ccunicode_to_codepoint(cp, (int)(rem > 4 ? 4 : rem), &codepoint);
+    int n = ccunicode_to_codepoint(cp, rem > 4 ? 4 : rem, &codepoint);
     if (n <= 0) return -1;  /* unreachable after validation */
     cp += n;
+
+    /* In ignore-space mode, horizontal white space is not part of the
+       word: it neither adds a trie edge nor contributes to `len`. */
+    if (ac->ignore_space && ccunicode_is_blank(codepoint)) continue;
+    eff_len += (size_t)n;
 
     ccmap_node_t *found = ccac_map_get(&cur->map, (uint32_t)codepoint);
     if (found) {
@@ -255,12 +270,14 @@ CCAC_INLINE int ccac_insert_one(ccac_t *ac, const char *word,
     }
   }
 
+  if (eff_len == 0) return 0;  /* empty after ignoring white space */
   if (cur == ac->root || cur->len > 0) {
     if (dup) *dup = true;
     return 0;  /* already present */
   }
 
-  cur->len = (uint32_t)word_len;
+  cur->len = (uint32_t)eff_len;
+  if (cur->len > ac->max_word_len) ac->max_word_len = cur->len;
   ac->size++;
   return 1;
 }
@@ -356,8 +373,8 @@ CCAC_INLINE bool ccac_rebuild_fail(ccac_t *ac) {
  *                   instead.  Also false on invalid arguments or
  *                   allocation failure.
  */
-CCAC_INLINE bool ccac_build(ccac_t *ac, const char *words, size_t len,
-                            int delimiter) {
+CCAC_INLINE bool ccac_build_impl(ccac_t *ac, const char *words, size_t len,
+                                 int delimiter) {
   if (!ac || !ac->root || !words) return false;
   if (len == 0) return true;
 
@@ -410,6 +427,53 @@ CCAC_INLINE bool ccac_build(ccac_t *ac, const char *words, size_t len,
   return ok;
 }
 
+/**
+ * Build the automaton from a delimited UTF-8 word list.
+ *
+ * This is the normal (space-sensitive) entry point.  It is rejected for
+ * automata switched to ignore-space mode; use @ref ccac_build_ignore_space
+ * for those instead.
+ */
+CCAC_INLINE bool ccac_build(ccac_t *ac, const char *words, size_t len,
+                            int delimiter) {
+  if (!ac) return false;
+  if (ac->ignore_space) return false;
+  return ccac_build_impl(ac, words, len, delimiter);
+}
+
+/**
+ * Build from a delimited UTF-8 word list, ignoring horizontal white space.
+ *
+ * Each word is normalized before insertion: horizontal white space
+ * (Unicode White_Space minus line terminators, including TAB and U+3000)
+ * is removed, so `"hello world"` is stored as `"helloworld"`.  Line
+ * terminators are *not* ignored and remain ordinary characters.
+ *
+ * This switches the automaton into ignore-space mode.  It may only be
+ * called while the automaton is empty; an automaton already populated by
+ * the normal @ref ccac_build/@ref ccac_add path is rejected, because the
+ * stored word lengths would no longer match the normalized byte stream.
+ *
+ * Search such an automaton with @ref ccac_match_ignore_space (or plain
+ * @ref ccac_match, which forwards automatically).  Match offsets refer to
+ * the original text and may span interior blanks.
+ *
+ * @param ac         initialised, empty automaton
+ * @param words      UTF-8 encoded word list
+ * @param len        byte length of `words`
+ * @param delimiter  single-byte separator (e.g. `'\\n'`, `','`, `'|'`)
+ * @return           true on success; false on invalid arguments, mixing
+ *                   with a non-ignore-space automaton, malformed UTF-8
+ *                   (unless `CCAC_SKIP_INVALID_UTF8`), or allocation error
+ */
+CCAC_INLINE bool ccac_build_ignore_space(ccac_t *ac, const char *words,
+                                         size_t len, int delimiter) {
+  if (!ac) return false;
+  if (ac->size > 0 && !ac->ignore_space) return false;
+  ac->ignore_space = true;
+  return ccac_build_impl(ac, words, len, delimiter);
+}
+
 /* ════════════════════════════════════════════════════════════════════════
 **  ccac_add  —  add a single word to a built automaton
 ** ════════════════════════════════════════════════════════════════════════ */
@@ -431,8 +495,8 @@ CCAC_INLINE bool ccac_build(ccac_t *ac, const char *words, size_t len,
  *              (`*dup` set to true), invalid UTF-8, or allocation error
  *              (`*dup` set to false)
  */
-CCAC_INLINE bool ccac_add(ccac_t *ac, const char *word, size_t len,
-                          bool *dup) {
+CCAC_INLINE bool ccac_add_impl(ccac_t *ac, const char *word, size_t len,
+                               bool *dup) {
   if (dup) *dup = false;
   if (!ac || !ac->root || !word || len == 0) return false;
 
@@ -443,9 +507,45 @@ CCAC_INLINE bool ccac_add(ccac_t *ac, const char *word, size_t len,
   return true;
 }
 
+/**
+ * Add a single word to a normal (space-sensitive) automaton.
+ *
+ * Rejected for automata switched to ignore-space mode; use
+ * @ref ccac_add_ignore_space instead.
+ */
+CCAC_INLINE bool ccac_add(ccac_t *ac, const char *word, size_t len,
+                          bool *dup) {
+  if (!ac) return false;
+  if (ac->ignore_space) return false;
+  return ccac_add_impl(ac, word, len, dup);
+}
+
+/**
+ * Add one word, ignoring horizontal white space.
+ *
+ * The word is normalized like @ref ccac_build_ignore_space: blanks are
+ * removed, and the terminal node records the normalized byte length.
+ * A word consisting only of blanks is a no-op and returns false.
+ *
+ * May only be used on an empty automaton or one already in ignore-space
+ * mode; mixing with the normal @ref ccac_add path is rejected.
+ */
+CCAC_INLINE bool ccac_add_ignore_space(ccac_t *ac, const char *word,
+                                       size_t len, bool *dup) {
+  if (dup) *dup = false;
+  if (!ac) return false;
+  if (ac->size > 0 && !ac->ignore_space) return false;
+  ac->ignore_space = true;
+  return ccac_add_impl(ac, word, len, dup);
+}
+
 /* ════════════════════════════════════════════════════════════════════════
 **  ccac_match  —  search UTF-8 text
 ** ════════════════════════════════════════════════════════════════════════ */
+
+CCAC_INLINE bool ccac_match_ignore_space(ccac_t *ac, const char *text,
+                                         size_t len, ccac_match_t *matches,
+                                         int *nmatch);
 
 /**
  * Search `text` for dictionary words.
@@ -482,6 +582,8 @@ CCAC_INLINE bool ccac_add(ccac_t *ac, const char *word, size_t len,
  */
 CCAC_INLINE bool ccac_match(ccac_t *ac, const char *text, size_t len,
                            ccac_match_t *matches, int *nmatch) {
+  if (ac && ac->ignore_space)
+    return ccac_match_ignore_space(ac, text, len, matches, nmatch);
   if (!ac || !ac->root || !text || !nmatch || *nmatch < 0) return false;
   if (len == 0) { *nmatch = 0; return true; }
 
@@ -500,7 +602,7 @@ CCAC_INLINE bool ccac_match(ccac_t *ac, const char *text, size_t len,
     uint32_t codepoint;
     size_t rem = len - byte_pos;
     int n = ccunicode_to_codepoint(text + byte_pos,
-                                   (int)(rem > 4 ? 4 : rem), &codepoint);
+                                   rem > 4 ? 4 : rem, &codepoint);
     if (n <= 0) {
 #ifdef CCAC_SKIP_INVALID_UTF8
       cur = ac->root;
@@ -548,6 +650,136 @@ CCAC_INLINE bool ccac_match(ccac_t *ac, const char *text, size_t len,
   }
 
 done:
+  *nmatch = matches ? count : 0;
+  return true;
+}
+
+/**
+ * Search `text`, ignoring horizontal white space.
+ *
+ * Requires an automaton built with @ref ccac_build_ignore_space or
+ * @ref ccac_add_ignore_space; plain @ref ccac_match forwards here
+ * automatically for such automata.  Horizontal white space (Unicode
+ * White_Space minus line terminators, including TAB and U+3000) is
+ * skipped without advancing the automaton, so `"he llo"` matches the
+ * normalized dictionary word `"hello"`.  Line terminators are not
+ * skipped and still break a match.
+ *
+ * Offsets refer to the original `text`: `s` is the first byte of the
+ * first non-blank character, `e` is one past the last byte of the last
+ * non-blank character, so `e - s` may include interior blanks.  Memory
+ * use is O(longest word): a ring buffer maps each normalized byte back
+ * to its original offset, giving O(1) start lookups.
+ *
+ * Malformed UTF-8 follows the same policy as @ref ccac_match.
+ *
+ * @param ac       automaton in ignore-space mode
+ * @param text     UTF-8 encoded text to scan
+ * @param len      byte length of `text`
+ * @param matches  output buffer, or NULL for existence-only check
+ * @param nmatch   [in] capacity of `matches`  [out] matches written
+ * @return         true on success, false on invalid arguments, malformed
+ *                 UTF-8, allocation failure, or a non-ignore-space automaton
+ */
+CCAC_INLINE bool ccac_match_ignore_space(ccac_t *ac, const char *text,
+                                         size_t len, ccac_match_t *matches,
+                                         int *nmatch) {
+  if (!ac || !ac->root || !text || !nmatch || *nmatch < 0) return false;
+  if (!ac->ignore_space) return false;
+  if (len == 0) { *nmatch = 0; return true; }
+
+  if (ac->dirty) {
+    if (!ccac_rebuild_fail(ac)) { *nmatch = 0; return false; }
+    ac->dirty = false;
+  }
+
+  int max_match = *nmatch;
+  if (ac->size == 0 || ac->max_word_len == 0) {
+    *nmatch = 0;
+    return true;
+  }
+  if (matches && max_match == 0) { *nmatch = 0; return true; }
+
+  int count = 0;
+  size_t cap = ac->max_word_len;
+
+  /* Record mode needs original offsets; test mode does not. */
+  size_t *ring = matches ? (size_t *)malloc(cap * sizeof(size_t)) : NULL;
+  if (matches && !ring) { *nmatch = 0; return false; }
+
+  ccac_word_node_t *cur = ac->root;
+  size_t byte_pos = 0;
+  size_t logical = 0;  /* normalized (non-blank) bytes consumed */
+
+  while (byte_pos < len) {
+    uint32_t codepoint;
+    size_t rem = len - byte_pos;
+    int n = ccunicode_to_codepoint(text + byte_pos,
+                                   rem > 4 ? 4 : rem, &codepoint);
+    if (n <= 0) {
+#ifdef CCAC_SKIP_INVALID_UTF8
+      /* Break the character stream: reset state and skip one byte. */
+      cur = ac->root;
+      byte_pos++;
+      continue;
+#else
+      free(ring);
+      *nmatch = 0;
+      return false;
+#endif
+    }
+
+    if (ccunicode_is_blank(codepoint)) {
+      byte_pos += (size_t)n;
+      continue;  /* blanks are invisible: keep the automaton state */
+    }
+
+    /* Map every normalized byte back to its original text offset. */
+    if (ring) {
+      for (int k = 0; k < n; k++)
+        ring[(logical + (size_t)k) % cap] = byte_pos + (size_t)k;
+    }
+    logical += (size_t)n;
+
+    /* follow fail links until we find a child or reach root */
+    while (cur != ac->root &&
+           ccac_map_get(&cur->map, (uint32_t)codepoint) == NULL) {
+      cur = cur->fail;
+    }
+
+    ccmap_node_t *fn = ccac_map_get(&cur->map, (uint32_t)codepoint);
+    if (fn) {
+      cur = CCMAP_CONTAINER(fn, ccac_word_node_t, node);
+    } else {
+      cur = ac->root;
+    }
+
+    /* collect matches ending at this position (output links) */
+    {
+      ccac_word_node_t *tmp = cur;
+      while (tmp) {
+        if (tmp->len > 0 && (size_t)tmp->len <= logical) {
+          if (matches) {
+            if (count >= max_match) goto done;
+            matches[count].s = ring[(logical - tmp->len) % cap];
+            matches[count].e = byte_pos + (size_t)n;
+          } else {
+            /* test mode: first match → done */
+            *nmatch = 1;
+            free(ring);
+            return true;
+          }
+          count++;
+        }
+        tmp = tmp->out;
+      }
+    }
+
+    byte_pos += (size_t)n;
+  }
+
+done:
+  free(ring);
   *nmatch = matches ? count : 0;
   return true;
 }
