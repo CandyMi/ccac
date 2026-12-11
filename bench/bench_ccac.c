@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <limits.h>
 #include <string.h>
 #include <stdbool.h>
 #include <time.h>
@@ -101,16 +102,43 @@ static double bench_ccac(const char *dict, size_t dict_len,
   }
   double t_build = now_ms() - t0;
 
-  int n = 2000000000;
+  /* test mode: stop at the first hit (existence-only) */
+  int exists = 0;
   t0 = now_ms();
-  ccac_match(&ac, text, text_len, NULL, &n);
-  double t_search = now_ms() - t0;
+  bool ok = ccac_match(&ac, text, text_len, NULL, &exists);
+  double t_test = now_ms() - t0;
+  if (!ok) {
+    fprintf(stderr, "ccac test scan failed\n");
+    ccac_destroy(&ac);
+    return -1;
+  }
 
-  *out_matches = n;
+  /* record mode: full scan.  One match per text byte is ample for this
+     corpus; if the buffer fills, ccac_match reports the truncated count. */
+  size_t cap = text_len ? text_len : 1;
+  if (cap > (size_t)INT_MAX) cap = (size_t)INT_MAX;
+  ccac_match_t *matches = (ccac_match_t *)malloc(cap * sizeof(*matches));
+  if (!matches) {
+    fprintf(stderr, "ccac match buffer allocation failed\n");
+    ccac_destroy(&ac);
+    return -1;
+  }
+
+  int total = (int)cap;
+  t0 = now_ms();
+  ok = ccac_match(&ac, text, text_len, matches, &total);
+  double t_search = now_ms() - t0;
+  free(matches);
   ccac_destroy(&ac);
 
-  printf("  ccac          build %7.0f ms | search %7.0f ms | %d matches\n",
-         t_build, t_search, n);
+  if (!ok) {
+    fprintf(stderr, "ccac record scan failed\n");
+    return -1;
+  }
+
+  *out_matches = total;
+  printf("  ccac          build %7.0f ms | test %7.0f ms | record %7.0f ms | %d matches\n",
+         t_build, t_test, t_search, total);
   return t_build + t_search;
 }
 
@@ -322,7 +350,7 @@ int main(int argc, char **argv) {
            t_pcre2 / t_ccac);
   }
 
-  printf("\n  recall (capped, vs ccac full = %d):\n", m_ccac);
+  printf("\n  match counts (capped methods; ccac full = %d):\n", m_ccac);
   if (m_map >= 0)
     printf("    naive(strstr) : %d matches\n", m_map);
   if (m_pcre2 >= 0)
