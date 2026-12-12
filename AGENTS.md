@@ -94,12 +94,17 @@ typedef struct ccac_match {
 
 // Half-open [s, e) — safe for printf("%.*s", e-s, text+s), no copy needed.
 
+typedef bool (*ccac_skip_fn)(uint32_t cp, void *user);
+
 typedef struct ccac {
   ccac_word_node_t *root;   // root trie node (word=0, len=0)
   ccac_word_node_t *nlist;  // linked list of all allocated nodes
   size_t            size;   // unique word count
   uint32_t          max_word_len; // longest normalized word (UTF-8 bytes)
-  bool              ignore_space; // horizontal-whitespace-insensitive mode
+  uint32_t          filter;    // CCAC_SKIP_* mask; 0 = strict matching
+  size_t            max_skip;  // max consecutive skipped code points per word
+  ccac_skip_fn      skip_fn;   // optional user predicate, or NULL
+  void             *skip_user; // opaque pointer for skip_fn
   bool              dirty;  // links need rebuilding before search
 } ccac_t;
 ```
@@ -116,7 +121,31 @@ bool ccac_add    (ccac_t *ac, const char *word, size_t len, bool *dup);
 bool ccac_match (ccac_t *ac, const char *text, size_t len,
                   ccac_match_t *matches, int *nmatch);
 
-/* optional horizontal-whitespace-insensitive mode */
+/* optional skip-filter mode */
+#define CCAC_SKIP_SPACE        (1u << 0)
+#define CCAC_SKIP_ZERO_WIDTH   (1u << 1)
+#define CCAC_SKIP_COMBINING    (1u << 2)
+#define CCAC_SKIP_VARIATION    (1u << 3)
+#define CCAC_SKIP_SYMBOL       (1u << 4)
+#define CCAC_SKIP_PUNCT_SOFT   (1u << 5)
+#define CCAC_SKIP_SENTENCE_END (1u << 6)
+
+#define CCAC_FILTER_NONE       0u
+#define CCAC_FILTER_SPACE      CCAC_SKIP_SPACE
+#define CCAC_FILTER_COMMON     (CCAC_SKIP_SPACE | CCAC_SKIP_ZERO_WIDTH | \
+                                CCAC_SKIP_COMBINING | CCAC_SKIP_VARIATION | \
+                                CCAC_SKIP_SYMBOL | CCAC_SKIP_PUNCT_SOFT)
+#define CCAC_FILTER_AGGRESSIVE (CCAC_FILTER_COMMON | CCAC_SKIP_SENTENCE_END)
+
+bool ccac_build_filter(ccac_t *ac, const char *words, size_t len,
+                       int delimiter, uint32_t filter, size_t max_skip);
+bool ccac_add_filter  (ccac_t *ac, const char *word, size_t len,
+                       bool *dup, uint32_t filter, size_t max_skip);
+bool ccac_match_filter(ccac_t *ac, const char *text, size_t len,
+                       ccac_match_t *matches, int *nmatch);
+bool ccac_set_skip_filter(ccac_t *ac, ccac_skip_fn fn, void *user);
+
+/* backwards-compatible shorthands for CCAC_FILTER_SPACE, no skip limit */
 bool ccac_build_ignore_space(ccac_t *ac, const char *words, size_t len,
                              int delimiter);
 bool ccac_add_ignore_space  (ccac_t *ac, const char *word, size_t len,
@@ -132,20 +161,52 @@ bool ccac_match_ignore_space(ccac_t *ac, const char *text, size_t len,
 | `!= NULL` | Record mode: writes up to `*nmatch` hits, stops at capacity |
 | `== NULL` | Test mode: returns on first match, `*nmatch` = 1 if found, 0 if not |
 
-#### Ignore-space mode
+#### Skip-filter mode
 
-`ccac_build_ignore_space` / `ccac_add_ignore_space` normalize each word by
-removing horizontal White_Space (`ccunicode_is_blank`: TAB, space, NBSP,
-U+1680, U+2000–U+200A, U+202F, U+205F, U+3000).  Line terminators are not
-ignored.  The automaton must be empty when switching; normal
-`ccac_build` / `ccac_add` are then rejected, and vice versa.
+A filter is a bitmask of `CCAC_SKIP_*` classes.  `ccac_build_filter` /
+`ccac_add_filter` remove filtered code points from each word before
+insertion; `ccac_match_filter` skips the same classes without advancing the
+automaton.  `ccac_build_ignore_space` / `ccac_add_ignore_space` /
+`ccac_match_ignore_space` are shorthands for `CCAC_FILTER_SPACE` with
+`max_skip = (size_t)-1`.
 
-`ccac_match_ignore_space` skips blanks without advancing the automaton, so
-`"he llo"` matches `"hello"`.  A ring buffer of `max_word_len` entries maps
-each normalized byte back to its original offset, giving O(longest word)
-memory and O(1) start lookup.  Match `s` / `e` refer to the original text and
-may span interior blanks.  Plain `ccac_match` forwards automatically for an
-automaton in ignore-space mode.
+Class coverage:
+
+| Flag | Coverage |
+| --- | --- |
+| `CCAC_SKIP_SPACE` | `ccunicode_is_blank` (TAB, space, NBSP, U+1680, U+2000–U+200A, U+202F, U+205F, U+3000) |
+| `CCAC_SKIP_ZERO_WIDTH` | `ccunicode_is_zero_width` plus `U+00AD`, `U+034F`, `U+061C`, `U+115F/1160`, `U+17B4/17B5`, `U+180B–180F`, `U+200E/200F`, `U+202A–202E`, `U+2061–2064`, `U+2066–206F`, `U+3164`, `U+FFA0`, `U+FFF0–FFF8`, tag characters |
+| `CCAC_SKIP_COMBINING` | Main Mn/Mc/Me blocks (`U+0300–036F`, `U+0483–0489`, `U+0591–05C7`, `U+0610–06ED`, Thai, Tibetan, Indic, `U+1AB0–1AFF`, `U+1DC0–1DFF`, `U+20D0–20F0`, `U+302A–302D`, `U+3099–309A`, `U+FE20–FE2F`, musical marks, …) |
+| `CCAC_SKIP_VARIATION` | `U+FE00–FE0F`, `U+E0100–E01EF` |
+| `CCAC_SKIP_SYMBOL` | Unicode `S*` blocks used as noise: currency, letterlike, arrows, math, box drawing, geometric shapes, dingbats, emoji (`U+1F000–1FAFF`) |
+| `CCAC_SKIP_PUNCT_SOFT` | `. * - _ ~ / \ + , : @` plus `·`, dashes, quotes, bullets, `、`, full-width forms |
+| `CCAC_SKIP_SENTENCE_END` | `! ? ;` and `。！？；` — opt-in, higher false positives |
+
+Hard boundaries (never crossed):
+
+- Line terminators (`ccunicode_is_newline`) always reset the automaton.
+- Sentence-ending punctuation resets the automaton unless
+  `CCAC_SKIP_SENTENCE_END` is set.
+
+`max_skip` bounds consecutive skipped code points inside one word; a longer
+run resets the automaton, so `草.....你妈` does not match `草你妈` with
+`max_skip = 4`.  Pass `(size_t)-1` for unlimited.
+
+The filter belongs to the automaton configuration: it must be chosen while
+the automaton is empty, and `ccac_build` / `ccac_add` are rejected
+afterwards.  `ccac_set_skip_filter` installs a predicate for code points
+outside the built-in classes and must also be called before the first word,
+so build-time and scan-time normalization stay identical.
+
+A ring buffer of `max_word_len` entries maps each normalized byte back to
+its original offset, giving O(longest word) memory and O(1) start lookup.
+Match `s` / `e` refer to the original text: `s` is the first non-skipped
+character, `e` is one past the last, so `e - s` may span interior noise.
+Plain `ccac_match` forwards automatically for an automaton in filter mode.
+
+The build-time predicate is `ccac_skip_cp`, shared by `ccac_insert_one` and
+`ccac_match_filter`; both must always use it so terminal `len` values match
+the scanned byte stream.
 
 ### UTF-8 error policy
 
@@ -326,6 +387,7 @@ cc -std=c99 -O2 $INC -o bench_ccac bench/bench_ccac.c -lpcre2-8
 | --- | --- |
 | `tests/test_unicode.c` | 286 |
 | `tests/test_ccac.c` | 126 |
+| `tests/test_ccac_filter.c` | 93 |
 | `tests/test_ccac_robust.c` | ~40,482 |
 | `tests/test_ccac_stress.c` | Recall validation (39,429 embedded words) |
 
@@ -353,11 +415,18 @@ cc -std=c99 -O2 $INC -o bench_ccac bench/bench_ccac.c -lpcre2-8
   the `CCAC_SKIP_INVALID_UTF8` opt-out in sync across both headers.
 - **Link construction is lazy only for `ccac_add`.**  `ccac_build` rebuilds
   once at the end; `ccac_match` rebuilds if `ac->dirty` is set.
-- **Ignore-space mode is opt-in and exclusive.**  `ccac_build_ignore_space` /
-  `ccac_add_ignore_space` normalize words with `ccunicode_is_blank`; normal
-  build/add are rejected on such automata (and vice versa).  The automaton
-  must be empty when switching, and `ccac_match_ignore_space` uses an
-  O(`max_word_len`) ring buffer.  Plain `ccac_match` forwards automatically.
+- **Skip-filter mode is opt-in and exclusive.**  `ccac_build_filter` /
+  `ccac_add_filter` normalize words with `ccac_skip_cp`; strict `ccac_build` /
+  `ccac_add` are rejected on such automata (and vice versa).  The filter and
+  `max_skip` are fixed once the automaton holds a word, and
+  `ccac_set_skip_filter` must be installed before the first word.
+  `ccac_match_filter` (and plain `ccac_match`, which forwards automatically)
+  uses an O(`max_word_len`) ring buffer.  Line terminators are always hard
+  boundaries; sentence-ending punctuation is hard unless
+  `CCAC_SKIP_SENTENCE_END` is set.
+- **Build-time and scan-time filtering share `ccac_skip_cp`.**  Any new
+  character class must be added there so terminal `len` values keep matching
+  the scanned normalized byte stream, and both headers must stay in sync.
 - **New tests** go in `tests/` with the `test_ccac_*.c` naming pattern.
 
 ---

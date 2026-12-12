@@ -14,7 +14,7 @@ Aho-Corasick multi-pattern keyword matching library — header-only C implementa
 - **Native UTF-8** — UCS-4 codec (via ccalg submodule), correct handling of CJK, emoji, and all Unicode planes
 - **Two backends** — hash-map (`ccac.h`) or red-black tree (`ccac1.h`), source-compatible drop-ins (not ABI-compatible — do not mix them across translation units)
 - **Two search modes** — record mode (collect all matches) and test mode (existence-only check)
-- **Optional whitespace-insensitive matching** — `ccac_match_ignore_space` skips horizontal blanks (TAB, space, NBSP, U+3000, …) without advancing the automaton; an O(longest word) ring buffer restores original-text offsets
+- **Optional skip-filter matching** — `ccac_match_filter` skips punctuation, zero-width and combining characters, variation selectors and emoji without advancing the automaton; hard boundaries (newlines, sentence ends) still break a match, and an O(longest word) ring buffer restores original-text offsets
 - **Cheap incremental add** — `ccac_add` costs O(word length); fail/output links are rebuilt lazily once before the next search
 - **Custom delimiters** — word lists accept any single-byte delimiter (newline, comma, pipe, etc.)
 - **No system dependencies** — only the C standard library; required containers are vendored in `3rd/ccalg`
@@ -110,9 +110,13 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 | `ccac_build(ac, words, len, delim)` | Append a delimited word list (does **not** clear existing words) |
 | `ccac_add(ac, word, len, &dup)` | Add one word; links are rebuilt lazily before the next search |
 | `ccac_match(ac, text, len, matches, &nmatch)` | Search text for dictionary words |
-| `ccac_build_ignore_space(ac, words, len, delim)` | Build from a word list, removing horizontal blanks (empty automaton only) |
-| `ccac_add_ignore_space(ac, word, len, &dup)` | Add one word with horizontal blanks removed |
-| `ccac_match_ignore_space(ac, text, len, matches, &nmatch)` | Search while skipping horizontal blanks |
+| `ccac_build_filter(ac, words, len, delim, filter, max_skip)` | Build from a word list with a `CCAC_SKIP_*` filter (empty automaton only) |
+| `ccac_add_filter(ac, word, len, &dup, filter, max_skip)` | Add one word with a skip filter |
+| `ccac_match_filter(ac, text, len, matches, &nmatch)` | Search while skipping filtered characters |
+| `ccac_set_skip_filter(ac, fn, user)` | Install a custom skip predicate (before the first word) |
+| `ccac_build_ignore_space(ac, words, len, delim)` | Shorthand for `CCAC_FILTER_SPACE` (empty automaton only) |
+| `ccac_add_ignore_space(ac, word, len, &dup)` | Shorthand for `CCAC_FILTER_SPACE` |
+| `ccac_match_ignore_space(ac, text, len, matches, &nmatch)` | Shorthand for searching with `CCAC_FILTER_SPACE` |
 
 **`ccac_match` modes:**
 
@@ -121,27 +125,77 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 | `!= NULL` | Record mode — writes up to `*nmatch` results into the buffer |
 | `== NULL` | Test mode — returns on first match; `*nmatch` = 1 if found, 0 if not |
 
-### Ignore-space mode
+### Skip-filter mode
 
-Build the dictionary with `ccac_build_ignore_space` / `ccac_add_ignore_space`,
-then search with `ccac_match_ignore_space` (plain `ccac_match` forwards
-automatically):
+Real-world text inserts noise between the characters of a blocked word —
+punctuation (`草.你.妈`), zero-width characters, variation selectors,
+combining marks, or emoji (`草😊你妈`).  A skip filter removes those
+characters when the dictionary is built **and** skips them while
+scanning, so every variant matches the normalized word.
 
 ```c
 ccac_t ac; ccac_init(&ac);
-ccac_build_ignore_space(&ac, "hello world\n", 12, '\n');
+ccac_build_filter(&ac, "草你妈\n", 10, '\n', CCAC_FILTER_COMMON, 5);
 
 ccac_match_t m[4]; int n = 4;
-ccac_match_ignore_space(&ac, "he llo   world", 14, m, &n);
-/* n == 1, m[0] = {0, 14} — offsets include the interior blanks */
+ccac_match(&ac, "草.你.妈", 11, m, &n);
+/* n == 1, m[0] = {0, 11} — offsets include the interior noise */
 
 ccac_destroy(&ac);
 ```
 
-Only horizontal White_Space is skipped (TAB, space, NBSP, U+2000–U+200A,
-U+202F, U+205F, U+3000); line terminators still break a match.  Words are
-normalized on insertion, so the automaton must be empty when switching modes,
-and normal `ccac_build` / `ccac_add` are rejected afterwards.
+Filter bits (`filter` is a bitmask):
+
+| Flag | Skips |
+|------|-------|
+| `CCAC_SKIP_SPACE` | Horizontal White_Space (TAB, space, NBSP, U+2000–U+200A, U+202F, U+205F, U+3000) |
+| `CCAC_SKIP_ZERO_WIDTH` | Zero-width and format characters, BOM, bidi controls, C0/C1 |
+| `CCAC_SKIP_COMBINING` | Combining marks (main Mn/Mc/Me blocks) |
+| `CCAC_SKIP_VARIATION` | Variation selectors (U+FE00–FE0F, U+E0100–E01EF) |
+| `CCAC_SKIP_SYMBOL` | Symbols, dingbats and emoji (Unicode S*) |
+| `CCAC_SKIP_PUNCT_SOFT` | Soft separators: `. * - _ ~ / , : @ brackets`, full-width forms |
+| `CCAC_SKIP_SENTENCE_END` | Sentence-ending punctuation (`。！？；!?;`) — opt-in |
+
+Presets:
+
+| Preset | Bits |
+|--------|------|
+| `CCAC_FILTER_NONE` | `0` — strict matching |
+| `CCAC_FILTER_SPACE` | `CCAC_SKIP_SPACE` — the classic ignore-space mode |
+| `CCAC_FILTER_COMMON` | space + zero-width + combining + variation + symbol + soft punctuation |
+| `CCAC_FILTER_AGGRESSIVE` | `CCAC_FILTER_COMMON` + sentence-ending punctuation |
+
+Boundaries and limits:
+
+- **Line terminators are always hard boundaries** and are never skipped:
+  `草\n你妈` never matches `草你妈`.
+- Sentence-ending punctuation is hard by default.  Set
+  `CCAC_SKIP_SENTENCE_END` to cross it, trading false positives for
+  recall.
+- `max_skip` bounds how many *consecutive* characters may be skipped
+  inside one word.  With `max_skip = 4`, `草.....你妈` does **not** match
+  `草你妈`; pass `(size_t)-1` for unlimited (the old behavior).
+- A hard boundary resets the automaton but not the byte stream, so
+  `草。你妈` still matches a `你妈` entry.
+
+Match offsets refer to the original text: `s` is the first non-skipped
+character, `e` is one past the last non-skipped character, so `e - s`
+may include interior noise.  `printf("%.*s", (int)(e - s), text + s)`
+therefore prints the raw hit with its noise.
+
+The filter is part of the automaton configuration, not a per-call
+argument: it must be chosen while the automaton is empty, and
+`ccac_build` / `ccac_add` are rejected afterwards.  Build a second
+automaton if you need both a strict and a filtered dictionary (a common
+pattern: strict hits are high-confidence, filtered hits go to review).
+
+`ccac_set_skip_filter` installs a predicate for code points outside the
+built-in classes; it must also be called before the first word so that
+build-time and scan-time normalization stay identical.
+
+`ccac_build_ignore_space` / `ccac_add_ignore_space` /
+`ccac_match_ignore_space` remain as shorthands for `CCAC_FILTER_SPACE`
+with no skip limit.
 
 ### Error handling
 

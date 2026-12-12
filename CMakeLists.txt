@@ -67,6 +67,11 @@ add_executable(test_ccac_robust tests/test_ccac_robust.c)
 add_test(NAME robust  COMMAND test_ccac_robust)
 set_tests_properties(robust PROPERTIES LABELS "robust")
 
+# ── skip-filter test ────────────────────────────────────────────────────
+add_executable(test_ccac_filter tests/test_ccac_filter.c)
+add_test(NAME filter  COMMAND test_ccac_filter)
+set_tests_properties(filter PROPERTIES LABELS "unit")
+
 # ════════════════════════════════════════════════════════════════════════
 #  Stress test — requires generated data files
 # ════════════════════════════════════════════════════════════════════════
@@ -152,7 +157,7 @@ endif()
 add_custom_target(check
   COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure -C $<CONFIG>
   WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
-  DEPENDS test_unicode test_ccac test_ccac_robust test_ccac_stress gen_stress_data
+  DEPENDS test_unicode test_ccac test_ccac_filter test_ccac_robust test_ccac_stress gen_stress_data
   COMMENT "Building and running all tests")
 
 # install headers — ccac own + ccalg submodule (flat, same dir so #include "..." resolves)

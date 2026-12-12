@@ -14,7 +14,7 @@
 - **原生 UTF-8 支持** — UCS-4 编解码器（来自 ccalg 子模块），正确处理中文、emoji 等多字节字符
 - **双后端容器** — 哈希表 (`ccac.h`) 或红黑树 (`ccac1.h`)，源码级 API 兼容（**非 ABI 兼容**，不要在多个编译单元混用）
 - **两种搜索模式** — 记录模式（收集所有匹配）和检测模式（仅判断是否存在）
-- **可选的忽略空白匹配** — `ccac_match_ignore_space` 跳过横向空白（TAB、空格、NBSP、U+3000 等）而不推进自动机；O(最长词) 环形缓冲还原原文偏移
+- **可选的过滤匹配** — `ccac_match_filter` 跳过标点、零宽字符、组合记号、变体选择符和 emoji 而不推进自动机；换行和句末标点等硬边界仍会打断匹配，O(最长词) 环形缓冲还原原文偏移
 - **低成本增量添加** — `ccac_add` 为 O(词长)，fail/output 链接在下次搜索前惰性重建一次
 - **自定义分隔符** — 词表支持任意单字节分隔符（换行、逗号、竖线等）
 - **无系统依赖** — 仅依赖 C 标准库，所需容器通过 git submodule 内置在 `3rd/ccalg`
@@ -110,9 +110,13 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 | `ccac_build(ac, words, len, delim)` | 追加分隔符词表（**不会**清空已有词） |
 | `ccac_add(ac, word, len, &dup)` | 添加单个词；链接在下次搜索前惰性重建 |
 | `ccac_match(ac, text, len, matches, &nmatch)` | 搜索文本 |
-| `ccac_build_ignore_space(ac, words, len, delim)` | 构建时移除横向空白（仅限空自动机） |
-| `ccac_add_ignore_space(ac, word, len, &dup)` | 添加单词并移除横向空白 |
-| `ccac_match_ignore_space(ac, text, len, matches, &nmatch)` | 搜索时跳过横向空白 |
+| `ccac_build_filter(ac, words, len, delim, filter, max_skip)` | 用 `CCAC_SKIP_*` 过滤器构建词表（仅限空自动机） |
+| `ccac_add_filter(ac, word, len, &dup, filter, max_skip)` | 添加单词并应用过滤器 |
+| `ccac_match_filter(ac, text, len, matches, &nmatch)` | 搜索时跳过被过滤字符 |
+| `ccac_set_skip_filter(ac, fn, user)` | 安装自定义跳过谓词（首个词之前） |
+| `ccac_build_ignore_space(ac, words, len, delim)` | `CCAC_FILTER_SPACE` 的简写（仅限空自动机） |
+| `ccac_add_ignore_space(ac, word, len, &dup)` | `CCAC_FILTER_SPACE` 的简写 |
+| `ccac_match_ignore_space(ac, text, len, matches, &nmatch)` | 以 `CCAC_FILTER_SPACE` 搜索的简写 |
 
 `ccac_match` 两种模式：
 
@@ -121,25 +125,67 @@ cc -std=c99 -O2 -Wall -Wextra $INC -o test_ccac_stress tests/test_ccac_stress.c
 | `!= NULL` | 记录模式 — 写入最多 `*nmatch` 条结果到缓冲区 |
 | `== NULL` | 检测模式 — 命中即返回，`*nmatch` = 1 找到 / 0 未找到 |
 
-### 忽略空白模式
+### 过滤匹配模式
 
-用 `ccac_build_ignore_space` / `ccac_add_ignore_space` 构建字典，再用
-`ccac_match_ignore_space` 搜索（普通 `ccac_match` 会自动转发）：
+真实文本会在敏感词字符之间插入噪声：标点（`草.你.妈`）、零宽字符、
+变体选择符、组合记号或 emoji（`草😊你妈`）。过滤器在构建词典时移除这些
+字符，**同时**在扫描时跳过它们，因此所有变体都能命中规范化后的词。
 
 ```c
 ccac_t ac; ccac_init(&ac);
-ccac_build_ignore_space(&ac, "hello world\n", 12, '\n');
+ccac_build_filter(&ac, "草你妈\n", 10, '\n', CCAC_FILTER_COMMON, 5);
 
 ccac_match_t m[4]; int n = 4;
-ccac_match_ignore_space(&ac, "he llo   world", 14, m, &n);
-/* n == 1，m[0] = {0, 14}，偏移区间包含内部空白 */
+ccac_match(&ac, "草.你.妈", 11, m, &n);
+/* n == 1，m[0] = {0, 11}，偏移区间包含内部噪声 */
 
 ccac_destroy(&ac);
 ```
 
-只跳过横向空白（TAB、空格、NBSP、U+2000–U+200A、U+202F、U+205F、U+3000），
-换行等行终止符仍会打断匹配。词在插入时被规范化，因此切换模式时自动机必须
-为空，切换后普通 `ccac_build` / `ccac_add` 会被拒绝。
+过滤位（`filter` 是位掩码）：
+
+| 标志 | 跳过的字符 |
+|------|-----------|
+| `CCAC_SKIP_SPACE` | 横向空白（TAB、空格、NBSP、U+2000–U+200A、U+202F、U+205F、U+3000） |
+| `CCAC_SKIP_ZERO_WIDTH` | 零宽与格式字符、BOM、双向控制符、C0/C1 |
+| `CCAC_SKIP_COMBINING` | 组合记号（主要 Mn/Mc/Me 区块） |
+| `CCAC_SKIP_VARIATION` | 变体选择符（U+FE00–FE0F、U+E0100–E01EF） |
+| `CCAC_SKIP_SYMBOL` | 符号、装饰符号与 emoji（Unicode S*） |
+| `CCAC_SKIP_PUNCT_SOFT` | 软分隔标点：`. * - _ ~ / , : @ 括号` 及全角形式 |
+| `CCAC_SKIP_SENTENCE_END` | 句末标点（`。！？；!?;`），默认不启用 |
+
+预设：
+
+| 预设 | 组成 |
+|------|------|
+| `CCAC_FILTER_NONE` | `0`，严格匹配 |
+| `CCAC_FILTER_SPACE` | `CCAC_SKIP_SPACE`，即原有的忽略空白模式 |
+| `CCAC_FILTER_COMMON` | 空白 + 零宽 + 组合记号 + 变体选择符 + 符号 + 软标点 |
+| `CCAC_FILTER_AGGRESSIVE` | `CCAC_FILTER_COMMON` + 句末标点 |
+
+边界与限制：
+
+- **换行永远是硬边界**，不会被跳过：`草\n你妈` 永远不会命中 `草你妈`。
+- 句末标点默认也是硬边界。启用 `CCAC_SKIP_SENTENCE_END` 可以跨越它，
+  代价是误报率上升。
+- `max_skip` 限制一个词内**连续**跳过的字符数。`max_skip = 4` 时，
+  `草.....你妈` **不会**命中 `草你妈`；传 `(size_t)-1` 表示不限（旧行为）。
+- 硬边界只重置自动机状态，不重置字节流，因此 `草。你妈` 仍能命中
+  `你妈` 这一词条。
+
+匹配偏移指向原文：`s` 是第一个未被跳过的字符，`e` 是最后一个未被跳过
+字符的下一位置，所以 `e - s` 可能包含内部噪声。用
+`printf("%.*s", (int)(e - s), text + s)` 打印的是带噪声的原始命中片段。
+
+过滤器属于自动机配置而非单次调用参数：必须在自动机为空时选定，之后
+`ccac_build` / `ccac_add` 会被拒绝。如果需要同时保留严格词典和过滤词典，
+请构建两个自动机（常见做法：严格命中高置信，过滤命中转人工复核）。
+
+`ccac_set_skip_filter` 用于扩展内置类别之外的字符，也必须在插入首个词
+之前调用，以保证建库与扫描使用同一套归一化规则。
+
+`ccac_build_ignore_space` / `ccac_add_ignore_space` /
+`ccac_match_ignore_space` 保留为 `CCAC_FILTER_SPACE` 且不限跳过的简写。
 
 ### 错误处理
 

@@ -120,3 +120,17 @@ jobs:
           g++ -std=c++17 -Wall -Wextra -I. -I3rd/ccalg/include \
             "$RUNNER_TEMP/test_ccac1.cpp" -o "$RUNNER_TEMP/test_ccac1_cpp"
           "$RUNNER_TEMP/test_ccac1_cpp"
+
+      - name: Compile and run C++ filter test (ccac.h)
+        run: |
+          g++ -std=c++17 -Wall -Wextra -I. -I3rd/ccalg/include \
+            -x c++ tests/test_ccac_filter.c -o "$RUNNER_TEMP/test_filter_cpp"
+          "$RUNNER_TEMP/test_filter_cpp"
+
+      - name: Compile and run C++ filter test (ccac1.h)
+        run: |
+          sed 's|#include "../ccac.h"|#include "ccac1.h"|' \
+            tests/test_ccac_filter.c > "$RUNNER_TEMP/test_filter1.cpp"
+          g++ -std=c++17 -Wall -Wextra -I. -I3rd/ccalg/include \
+            "$RUNNER_TEMP/test_filter1.cpp" -o "$RUNNER_TEMP/test_filter1_cpp"
+          "$RUNNER_TEMP/test_filter1_cpp"
